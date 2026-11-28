@@ -1,0 +1,290 @@
+"""TVmaze client: paced requests, 429 handling, tiered caching.
+
+TVmaze's public API needs no authentication. Two things shape this
+client instead:
+
+* **Rate limit.** At least 20 calls per 10 seconds per IP, and a 429 past
+  that. Calls are paced in-process so a full show (show, cast, images,
+  seasons, episodes, alternate lists) does not trip it, and a 429 that
+  arrives anyway is waited out and retried. A 429 is never cached and
+  never reported upstream as 'not found'.
+* **Lookups redirect.** /lookup/shows answers 301 to /shows/:id, which
+  requests follows. A 404 there means TVmaze has no show with that id.
+
+Caching tiers:
+
+    episode lists    a day
+    everything else  an hour   (TVmaze itself caches most output 60 min)
+    known-missing    5 min
+"""
+import collections
+import logging
+import threading
+import time
+
+import requests
+
+from .cache_core import Cache, MISSING, NEGATIVE
+from .config import config
+
+log = logging.getLogger(__name__)
+
+_local = threading.local()
+_cache = Cache(max_entries=config.cache_max_entries)
+
+_auth = {'disabled': False}
+
+
+def _session():
+    sess = getattr(_local, 'session', None)
+    if sess is None:
+        sess = requests.Session()
+        sess.headers.update({'Accept': 'application/json',
+                             'User-Agent': config.user_agent})
+        _local.session = sess
+    return sess
+
+
+def auth_configured():
+    return bool(config.api_user and config.api_key)
+
+
+def _auth_tuple():
+    if auth_configured() and not _auth['disabled']:
+        return (config.api_user, config.api_key)
+    return None
+
+
+def cache_stats():
+    stats = _cache.stats()
+    stats.update({
+        'ttl': config.cache_ttl,
+        'episodeTtl': config.episode_cache_ttl,
+        'negativeTtl': config.negative_cache_ttl,
+        'rateLimited': _pacer.limited,
+    })
+    return stats
+
+
+def cache_clear():
+    _cache.clear()
+
+
+# --------------------------------------------------------------------- pacing
+
+class Pacer(object):
+    """Sliding-window limit on upstream calls, shared by all threads."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._calls = collections.deque()
+        self.limited = 0
+
+    def wait(self):
+        limit = max(1, config.rate_limit)
+        window = max(1, config.rate_window)
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                while self._calls and now - self._calls[0] >= window:
+                    self._calls.popleft()
+                if len(self._calls) < limit:
+                    self._calls.append(now)
+                    return
+                delay = window - (now - self._calls[0])
+            time.sleep(max(0.05, delay))
+
+
+_pacer = Pacer()
+
+
+def _retry_after(resp, attempt):
+    raw = resp.headers.get('Retry-After') if resp is not None else None
+    try:
+        return min(max(float(raw), 0.5), 30.0)
+    except (TypeError, ValueError):
+        return min(2 ** attempt, 10)
+
+
+# ------------------------------------------------------------------- requests
+
+def get_json(path, params=None, ttl=None):
+    """GET a path and return the decoded JSON body, or None.
+
+    None covers every failure - timeout, 5xx, 404, a 429 that would not
+    clear. Callers must turn that into an error status and never into an
+    empty success: Plex treats an empty 200 container as authoritative.
+    """
+    path = path.lstrip('/')
+    if ttl is None:
+        ttl = config.cache_ttl
+    key = (path, tuple(sorted((params or {}).items())))
+
+    cached = _cache.get(key, ttl)
+    if cached is NEGATIVE:
+        return None
+    if cached is not MISSING:
+        return cached
+
+    lock = _cache.key_lock(key)
+    with lock:
+        cached = _cache.get(key, ttl)
+        if cached is NEGATIVE:
+            _cache.coalesced += 1
+            return None
+        if cached is not MISSING:
+            _cache.coalesced += 1
+            return cached
+        return _fetch(path, params, key)
+
+
+def _fetch(path, params, key):
+    url = '%s/%s' % (config.api_base.rstrip('/'), path)
+    last = None
+    attempts = max(1, config.retries)
+    attempt = 0
+    while attempt < attempts:
+        _pacer.wait()
+        try:
+            _cache.upstream_calls += 1
+            resp = _session().get(url, params=params, auth=_auth_tuple(),
+                                  timeout=config.timeout)
+        except requests.RequestException as exc:
+            last = str(exc)
+            _cache.upstream_errors += 1
+            time.sleep(min(2 ** attempt, 8))
+            attempt += 1
+            continue
+
+        if resp.status_code == 429:
+            # Wait it out. Does not count as a failed attempt more than
+            # once per pause, and is never cached.
+            _pacer.limited += 1
+            delay = _retry_after(resp, attempt)
+            log.info('%s -> 429; waiting %.1fs', path, delay)
+            time.sleep(delay)
+            attempt += 1
+            last = 'HTTP 429'
+            continue
+
+        if resp.status_code == 401 and _auth_tuple():
+            # Bad optional credentials should not take the provider down:
+            # the public API does not need them.
+            log.error('TVmaze rejected TVMAZE_API_USER/TVMAZE_API_KEY; '
+                      'continuing without them')
+            _auth['disabled'] = True
+            continue
+
+        if resp.status_code == 404:
+            _cache.put(key, NEGATIVE)
+            return None
+
+        if resp.status_code >= 500:
+            last = 'HTTP %s' % resp.status_code
+            _cache.upstream_errors += 1
+            time.sleep(min(2 ** attempt, 8))
+            attempt += 1
+            continue
+
+        if resp.status_code != 200:
+            log.warning('%s -> HTTP %s', path, resp.status_code)
+            _cache.put(key, NEGATIVE)
+            return None
+
+        try:
+            body = resp.json()
+        except ValueError:
+            log.warning('%s -> non-JSON body', path)
+            _cache.upstream_errors += 1
+            return None
+
+        if body is None:
+            _cache.put(key, NEGATIVE)
+            return None
+        _cache.put(key, body)
+        return body
+
+    # Transport, 5xx or 429 failure: deliberately not cached as negative.
+    log.warning('%s failed after %d attempts: %s', path, attempts, last)
+    return None
+
+
+def _as_list(data):
+    return data if isinstance(data, list) else ([] if data is not None
+                                                else None)
+
+
+def _as_dict(data):
+    return data if isinstance(data, dict) else None
+
+
+# ------------------------------------------------------------------ endpoints
+
+def search(query):
+    """-> [show, ...] best first (each with `_score`), or None on failure."""
+    data = get_json('search/shows', {'q': query})
+    if data is None:
+        return None
+    out = []
+    for row in data if isinstance(data, list) else []:
+        show = row.get('show') if isinstance(row, dict) else None
+        if isinstance(show, dict) and show.get('id'):
+            show = dict(show)
+            show['_score'] = row.get('score')
+            out.append(show)
+    return out
+
+
+def lookup(thetvdb=None, imdb=None):
+    """A show by its TheTVDB or IMDb id, or None."""
+    if thetvdb:
+        params = {'thetvdb': thetvdb}
+    elif imdb:
+        params = {'imdb': imdb}
+    else:
+        return None
+    return _as_dict(get_json('lookup/shows', params))
+
+
+def show(show_id):
+    return _as_dict(get_json('shows/%s' % show_id))
+
+
+def cast(show_id):
+    return _as_list(get_json('shows/%s/cast' % show_id)) or []
+
+
+def crew(show_id):
+    return _as_list(get_json('shows/%s/crew' % show_id)) or []
+
+
+def images(show_id):
+    return _as_list(get_json('shows/%s/images' % show_id)) or []
+
+
+def seasons(show_id):
+    return _as_list(get_json('shows/%s/seasons' % show_id))
+
+
+def episodes(show_id):
+    """Aired-order episode list including specials, or None on failure."""
+    return _as_list(get_json('shows/%s/episodes' % show_id,
+                             {'specials': 1},
+                             ttl=config.episode_cache_ttl))
+
+
+def alternate_lists(show_id):
+    return _as_list(get_json('shows/%s/alternatelists' % show_id,
+                             ttl=config.episode_cache_ttl))
+
+
+def alternate_episodes(list_id):
+    """An alternate list's entries, each with its episode embedded."""
+    return _as_list(get_json('alternatelists/%s/alternateepisodes' % list_id,
+                             {'embed': 'episodes'},
+                             ttl=config.episode_cache_ttl))
+
+
+def episode(episode_id):
+    """An episode with its show embedded, or None."""
+    return _as_dict(get_json('episodes/%s' % episode_id, {'embed': 'show'}))

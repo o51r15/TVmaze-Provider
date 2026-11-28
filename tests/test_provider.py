@@ -1,0 +1,480 @@
+"""Config, mapping, client and provider tests.
+
+Upstream is stubbed; no network and no API key needed:
+
+    python3 tests/test_provider.py
+
+The provider tests carry over every Plex behaviour the TheTVDB provider
+had a test for, against Firefly-shaped TVmaze data.
+"""
+import os
+import sys
+import unittest
+from contextlib import contextmanager
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+
+from tvmaze_provider import config as config_mod  # noqa: E402
+from tvmaze_provider.config import config, truthy  # noqa: E402
+from tvmaze_provider import cache_core, mapping, series, tvmaze  # noqa: E402
+
+ID = 'tv.plex.agents.custom.tvmaze'
+
+
+@contextmanager
+def setting(**values):
+    old = {k: getattr(config, k) for k in values}
+    for k, v in values.items():
+        setattr(config, k, v)
+    try:
+        yield
+    finally:
+        for k, v in old.items():
+            setattr(config, k, v)
+
+
+# ------------------------------------------------------------------ fixtures
+
+def ep(eid, season, number, name, airdate='2002-10-01', kind='regular',
+       airstamp=None):
+    return {'id': eid, 'season': season, 'number': number, 'name': name,
+            'type': kind, 'airdate': airdate, 'airstamp': airstamp,
+            'runtime': 60, 'summary': '<p>%s &amp; more</p>' % name,
+            'image': {'medium': 'm%s' % eid, 'original': 'o%s' % eid},
+            '_links': {'show': {'href': 'https://api.tvmaze.com/shows/180'}}}
+
+
+# Firefly as TVmaze has it: Serenity aired 11th, the last three unaired.
+AIRED = [ep(12995 + i, 1, i + 1, 'Ep%d' % (i + 1)) for i in range(10)]
+AIRED.append(ep(13005, 1, 11, 'Serenity', '2002-12-20'))
+AIRED += [ep(13007 + i, 1, 12 + i, 'Late%d' % i, '') for i in range(3)]
+AIRED.append(ep(20001, 1, None, 'Done the Impossible', '2006-07-01',
+                'significant_special', '2006-07-01T00:00:00+00:00'))
+AIRED.append(ep(20002, 1, None, 'Recap', '2002-09-01',
+                'insignificant_special'))
+EP_BY_ID = {e['id']: e for e in AIRED}
+
+
+def alt_entry(season, number, eid):
+    return {'id': eid * 10, 'season': season, 'number': number,
+            '_embedded': {'episodes': [EP_BY_ID[eid]]}}
+
+
+# DVD order: Serenity first, then the rest in production order.
+DVD = [alt_entry(1, 1, 13005)] + [
+    alt_entry(1, n + 2, eid) for n, eid in
+    enumerate([e['id'] for e in AIRED
+               if e['type'] == 'regular' and e['id'] != 13005])]
+# A partial order missing a released episode (Ep1).
+PARTIAL = [alt_entry(1, n + 1, e['id']) for n, e in
+           enumerate([e for e in AIRED if e['type'] == 'regular'][1:])]
+
+LISTS = {
+    180: [
+        {'id': 1, 'dvd_release': True},
+        {'id': 2, 'broadcast_premiere': True,
+         'network': {'name': 'BBC Two'}},
+        {'id': 3, 'verbatim_order': True},       # exists but is empty
+    ],
+}
+ALT = {'1': DVD, '2': PARTIAL, '3': []}
+
+SHOW = {'id': 180, 'name': 'Firefly', 'premiered': '2002-09-20',
+        'status': 'Ended', 'averageRuntime': 64, 'genres': ['Drama'],
+        'network': {'name': 'FOX'},
+        'externals': {'thetvdb': 78874, 'imdb': 'tt0303461'},
+        'image': {'medium': 'pm', 'original': 'po'},
+        'summary': '<p>Five hundred years in the future.</p>'}
+
+
+def stub_client(**override):
+    funcs = {
+        'show': lambda sid: SHOW if str(sid) == '180' else None,
+        'cast': lambda sid: [{'person': {'name': 'Nathan Fillion',
+                                         'image': {'original': 'nf'}},
+                              'character': {'name': 'Mal'}}],
+        'crew': lambda sid: [],
+        'images': lambda sid: [],
+        'seasons': lambda sid: [{'number': 1, 'image': {'original': 's1'}}],
+        'episodes': lambda sid: list(AIRED) if str(sid) == '180' else None,
+        'alternate_lists': lambda sid: LISTS.get(int(sid), []),
+        'alternate_episodes': lambda lid: ALT.get(str(lid)),
+        'episode': lambda eid: dict(
+            EP_BY_ID[int(eid)], _embedded={'show': SHOW})
+        if int(eid) in EP_BY_ID else None,
+        'search': lambda q: [dict(SHOW, _score=10)],
+        'lookup': lambda thetvdb=None, imdb=None: SHOW
+        if str(thetvdb) == '78874' or imdb == 'tt0303461' else None,
+    }
+    funcs.update(override)
+    return mock.patch.multiple(tvmaze, **funcs)
+
+
+# -------------------------------------------------------------------- config
+
+class ConfigTest(unittest.TestCase):
+    def test_one_truthy_definition(self):
+        for value in ('1', 'true', 'True', 'YES', 'on'):
+            self.assertTrue(truthy(value))
+        for value in ('0', 'false', '', 'off', None):
+            self.assertFalse(truthy(value))
+
+    def test_bad_int_falls_back_instead_of_crashing(self):
+        with mock.patch.dict(os.environ, {'X_TEST_INT': 'abc'}), \
+                mock.patch('sys.stderr'):
+            self.assertEqual(config_mod._int('X_TEST_INT', 7), 7)
+
+    def test_key_is_optional(self):
+        self.assertEqual(config_mod.Config.api_key, os.environ.get(
+            'TVMAZE_API_KEY', ''))
+        with setting(api_user='', api_key=''):
+            self.assertFalse(tvmaze.auth_configured())
+            self.assertIsNone(tvmaze._auth_tuple())
+        with setting(api_user='me', api_key='k'):
+            self.assertTrue(tvmaze.auth_configured())
+
+
+# ------------------------------------------------------------------- mapping
+
+class MappingTest(unittest.TestCase):
+    def test_html_is_stripped(self):
+        self.assertEqual(
+            mapping.clean_html('<p>A <i>ship</i> &amp; crew.</p><p>Two</p>'),
+            'A ship & crew.\n\nTwo')
+        self.assertEqual(mapping.clean_html(None), '')
+
+    def test_external_ids_from_every_guid_form(self):
+        cases = [
+            ({'guid': 'tvdb://78874'}, ('thetvdb', '78874')),
+            ({'guid': 'com.plexapp.agents.thetvdb://78874?lang=en'},
+             ('thetvdb', '78874')),
+            ({'guid': 'tv.plex.agents.custom.tvdb://show/show-78874'},
+             ('thetvdb', '78874')),
+            ({'Guid': [{'id': 'imdb://tt0303461'}]}, ('imdb', 'tt0303461')),
+            ({'title': 'Firefly {tvmaze-180}'}, ('tvmaze', '180')),
+            ({'title': 'Firefly (2002) {tvdb-78874}'}, ('thetvdb', '78874')),
+            ({'filename': '/tv/Firefly {imdb-tt0303461}/x.mkv'},
+             ('imdb', 'tt0303461')),
+        ]
+        for hints, expected in cases:
+            self.assertIn(expected, mapping.external_ids(hints, ID), hints)
+
+    def test_own_guid_wins(self):
+        hints = {'guid': ID + '://show/show-180', 'title': '{tvdb-1}'}
+        self.assertEqual(mapping.external_ids(hints, ID)[0],
+                         ('tvmaze', '180'))
+        self.assertEqual(mapping.own_guid_id(
+            {'guid': ID + '://season/season-180-alt1-2'}, ID), '180')
+
+    def test_clean_title_and_year(self):
+        hints = {'title': 'Firefly (2002) {tvmaze-180}'}
+        self.assertEqual(mapping.clean_title(hints['title']), 'Firefly')
+        self.assertEqual(mapping.hint_year(hints), '2002')
+
+    def test_images_main_poster_first_and_typography_dropped(self):
+        rows = [
+            {'type': 'background', 'main': False, 'resolutions': {
+                'original': {'url': 'bg-small', 'width': 10, 'height': 10}}},
+            {'type': 'background', 'main': False, 'resolutions': {
+                'original': {'url': 'bg-big', 'width': 99, 'height': 99}}},
+            {'type': 'typography', 'main': True, 'resolutions': {
+                'original': {'url': 'logo'}}},
+            {'type': 'poster', 'main': True, 'resolutions': {
+                'original': {'url': 'poster'}}},
+        ]
+        urls = [i['url'] for i in mapping.images_for({}, rows)]
+        self.assertEqual(urls, ['poster', 'bg-big', 'bg-small'])
+
+    def test_people_cap_and_crew_off_by_default(self):
+        cast = [{'person': {'name': 'P%d' % i}} for i in range(5)]
+        crew = [{'type': 'Creator', 'person': {'name': 'Joss'}}]
+        with setting(max_cast=3):
+            self.assertEqual(len(mapping.people_from(cast, crew)), 3)
+        self.assertNotIn('Joss', [r['tag'] for r in
+                                  mapping.people_from(cast, crew)])
+        with setting(include_crew=True):
+            self.assertIn({'tag': 'Joss', 'order': 6, 'role': 'Creator'},
+                          mapping.people_from(cast, crew))
+
+
+# ---------------------------------------------------------------------- keys
+
+class KeyTest(unittest.TestCase):
+    def test_round_trip(self):
+        self.assertEqual(series.parse_key(series.season_key(180, 2, 'alt1')),
+                         ('season', '180', 2, 'alt1'))
+        self.assertEqual(series.parse_key(series.episode_key(13005, 'alt1')),
+                         ('episode', '13005', None, 'alt1'))
+        self.assertEqual(series.parse_key('show-180'),
+                         ('show', '180', None, 'aired'))
+
+    def test_keys_without_order_are_aired(self):
+        self.assertEqual(series.parse_key('season-180-1'),
+                         ('season', '180', 1, 'aired'))
+        self.assertEqual(series.parse_key('ep-13005'),
+                         ('episode', '13005', None, 'aired'))
+
+    def test_bad_keys(self):
+        for key in ('season-180', 'show-', 'ep-', 'nonsense', 'season-x-1',
+                    'ep-1-dvd'):
+            self.assertEqual(series.parse_key(key), series.NO_KEY, key)
+
+    def test_plex_order_ids(self):
+        self.assertEqual(series.to_plex_order('aired'), 'tvmazeAiring')
+        self.assertEqual(series.to_plex_order('alt12'), 'tvmazeAlt12')
+        self.assertEqual(series.from_plex_order('tvmazeAlt12'), 'alt12')
+        for other in ('tvdbAiring', 'tmdbAiring', 'tvmazeAiring', 'aired'):
+            self.assertEqual(series.from_plex_order(other), 'aired')
+        self.assertEqual(series.from_plex_order('tvdbDvd'), 'dvd')
+        self.assertIsNone(series.from_plex_order('tvdbAbsolute'))
+
+    def test_list_labels(self):
+        self.assertEqual(series.list_label({'dvd_release': True}),
+                         ('dvd', 'DVD Release'))
+        self.assertEqual(series.list_label(
+            {'country_premiere': True, 'network': {'name': 'BBC One'}}),
+            ('country', 'Country Premiere (BBC One)'))
+
+
+# -------------------------------------------------------------------- client
+
+class FakeResp(object):
+    def __init__(self, status, body=None, headers=None):
+        self.status_code = status
+        self._body = body
+        self.headers = headers or {}
+
+    def json(self):
+        return self._body
+
+
+class ClientTest(unittest.TestCase):
+    def setUp(self):
+        tvmaze.cache_clear()
+        tvmaze._auth['disabled'] = False
+        self.sleep = mock.patch('time.sleep').start()
+        self.addCleanup(mock.patch.stopall)
+
+    def session(self, *responses):
+        sess = mock.Mock()
+        sess.get.side_effect = list(responses)
+        mock.patch.object(tvmaze, '_session', return_value=sess).start()
+        return sess
+
+    def test_429_is_waited_out_and_not_cached(self):
+        sess = self.session(FakeResp(429, headers={'Retry-After': '2'}),
+                            FakeResp(200, {'id': 1}))
+        self.assertEqual(tvmaze.get_json('shows/1'), {'id': 1})
+        self.assertEqual(sess.get.call_count, 2)
+        self.sleep.assert_any_call(2.0)
+
+    def test_429_that_never_clears_is_a_failure_not_a_miss(self):
+        self.session(*[FakeResp(429)] * 5, FakeResp(200, {'id': 1}))
+        with setting(retries=2):
+            self.assertIsNone(tvmaze.get_json('shows/1'))
+            # Not cached as absent: the next call goes upstream again.
+            self.assertEqual(tvmaze.get_json('shows/1'), None)
+
+    def test_404_is_remembered(self):
+        sess = self.session(FakeResp(404))
+        self.assertIsNone(tvmaze.get_json('shows/9'))
+        self.assertIsNone(tvmaze.get_json('shows/9'))
+        self.assertEqual(sess.get.call_count, 1)
+
+    def test_bad_optional_credentials_do_not_break_requests(self):
+        sess = self.session(FakeResp(401), FakeResp(200, {'id': 1}))
+        with setting(api_user='me', api_key='wrong'):
+            self.assertEqual(tvmaze.get_json('shows/1'), {'id': 1})
+        self.assertEqual(sess.get.call_args_list[0][1]['auth'],
+                         ('me', 'wrong'))
+        self.assertIsNone(sess.get.call_args_list[1][1]['auth'])
+
+    def test_search_failure_is_none_not_empty(self):
+        self.session(*[FakeResp(503)] * 3)
+        self.assertIsNone(tvmaze.search('firefly'))
+
+    def test_pacer_limits_calls(self):
+        pacer = tvmaze.Pacer()
+        times = iter([0.0] * 3 + [0.0, 10.5, 10.5])
+        with setting(rate_limit=3, rate_window=10), \
+                mock.patch('time.monotonic', side_effect=lambda: next(times)):
+            for _ in range(4):
+                pacer.wait()
+        self.assertTrue(self.sleep.called)
+
+
+class CacheTest(unittest.TestCase):
+    def test_bounded_and_negative_distinct(self):
+        cache = cache_core.Cache(max_entries=2)
+        for k in 'abc':
+            cache.put(k, k)
+        self.assertIs(cache.get('a', 60), cache_core.MISSING)
+        cache.put('n', cache_core.NEGATIVE)
+        self.assertIs(cache.get('n', 60), cache_core.NEGATIVE)
+
+
+# ------------------------------------------------------------------ provider
+
+class ProviderTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.stub = stub_client()
+        cls.stub.start()
+        from tvmaze_provider import app as app_mod
+        cls.client = app_mod.create_app().test_client()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.stub.stop()
+
+    def get(self, path, status=200):
+        resp = self.client.get('/tvmaze' + path)
+        self.assertEqual(resp.status_code, status, resp.get_json())
+        return resp.get_json()
+
+    def items(self, path):
+        return self.get(path)['MediaContainer']['Metadata']
+
+    def order_ids(self):
+        show = self.items('/library/metadata/show-180')[0]
+        return [t['id'] for t in show.get('SeasonType', [])]
+
+    def test_show_lists_orders_aired_first(self):
+        self.assertEqual(self.order_ids(),
+                         ['tvmazeAiring', 'tvmazeAlt1', 'tvmazeAlt2'])
+        show = self.items('/library/metadata/show-180')[0]
+        self.assertEqual(show['summary'], 'Five hundred years in the future.')
+        self.assertIn({'id': 'tvdb://78874'}, show['Guid'])
+
+    def test_empty_list_never_offered(self):
+        self.assertNotIn('tvmazeAlt3', self.order_ids())
+
+    def test_partial_hidden_when_strict(self):
+        with setting(full_orders_only=True):
+            self.assertEqual(self.order_ids(), ['tvmazeAiring', 'tvmazeAlt1'])
+
+    def test_unaired_and_specials_not_required_when_strict(self):
+        # DVD has the unaired three but no specials; still complete.
+        with setting(full_orders_only=True):
+            self.assertIn('tvmazeAlt1', self.order_ids())
+
+    def test_no_order_is_aired(self):
+        seasons = self.items('/library/metadata/show-180/children')
+        self.assertTrue(all('-aired-' in s['ratingKey'] for s in seasons))
+
+    def test_both_parameter_spellings_switch_order(self):
+        for name in ('episodeOrder', 'episodeOrdering'):
+            seasons = self.items('/library/metadata/show-180/children?%s='
+                                 'tvmazeAlt1' % name)
+            self.assertEqual(seasons[0]['ratingKey'], 'season-180-alt1-1')
+
+    def test_order_survives_down_the_tree(self):
+        eps = self.items('/library/metadata/season-180-alt1-1/children')
+        self.assertEqual(eps[0]['title'], 'Serenity')
+        self.assertEqual(eps[0]['ratingKey'], 'ep-13005-alt1')
+        self.assertEqual(eps[0]['parentRatingKey'], 'season-180-alt1-1')
+
+    def test_single_episode_renumbered_for_its_order(self):
+        aired = self.items('/library/metadata/ep-13005-aired')[0]
+        dvd = self.items('/library/metadata/ep-13005-alt1')[0]
+        self.assertEqual((aired['parentIndex'], aired['index']), (1, 11))
+        self.assertEqual((dvd['parentIndex'], dvd['index']), (1, 1))
+        self.assertEqual(dvd['summary'], 'Serenity & more')
+
+    def test_order_show_lacks_returns_no_seasons(self):
+        data = self.get('/library/metadata/show-180/children?episodeOrder='
+                        'tvdbAbsolute')
+        self.assertEqual(data['MediaContainer']['Metadata'], [])
+
+    def test_other_providers_orders_carry_over(self):
+        seasons = self.items('/library/metadata/show-180/children?'
+                             'episodeOrder=tvdbDvd')
+        self.assertEqual(seasons[0]['ratingKey'], 'season-180-alt1-1')
+        seasons = self.items('/library/metadata/show-180/children?'
+                             'episodeOrder=tvdbAiring')
+        self.assertEqual(seasons[-1]['ratingKey'], 'season-180-aired-1')
+
+    def test_specials_in_season_zero(self):
+        seasons = self.items('/library/metadata/show-180/children')
+        self.assertEqual([s['index'] for s in seasons], [0, 1])
+        specials = self.items('/library/metadata/season-180-aired-0/children')
+        self.assertEqual([e['title'] for e in specials],
+                         ['Done the Impossible'])
+        with setting(insignificant_specials=True):
+            specials = self.items(
+                '/library/metadata/season-180-aired-0/children')
+            # Air-date order: the 2002 recap first.
+            self.assertEqual([e['title'] for e in specials],
+                             ['Recap', 'Done the Impossible'])
+        with setting(include_specials=False):
+            seasons = self.items('/library/metadata/show-180/children')
+            self.assertEqual([s['index'] for s in seasons], [1])
+
+    def test_upstream_failure_is_never_an_empty_200(self):
+        with mock.patch.object(tvmaze, 'episodes', lambda sid: None):
+            self.get('/library/metadata/show-180/children', 503)
+            self.get('/library/metadata/season-180-aired-1/children', 503)
+            self.get('/library/metadata/show-180/grandchildren', 503)
+
+    def test_failed_search_is_503_not_no_match(self):
+        with mock.patch.object(tvmaze, 'search', lambda q: None):
+            resp = self.client.post('/tvmaze/library/metadata/matches',
+                                    json={'type': 2, 'title': 'Firefly'})
+            self.assertEqual(resp.status_code, 503)
+
+    def test_season_match_honours_order_and_includes_children(self):
+        resp = self.client.post('/tvmaze/library/metadata/matches', json={
+            'type': 3, 'parentGuid': ID + '://show/show-180', 'index': 1,
+            'includeChildren': 1, 'episodeOrder': 'tvmazeAlt1'})
+        season = resp.get_json()['MediaContainer']['Metadata'][0]
+        self.assertEqual(season['ratingKey'], 'season-180-alt1-1')
+        self.assertIsInstance(season['Children'], dict)
+        self.assertEqual(season['Children']['Metadata'][0]['title'],
+                         'Serenity')
+
+    def test_match_by_legacy_tvdb_guid(self):
+        resp = self.client.post('/tvmaze/library/metadata/matches', json={
+            'type': 2, 'title': 'Something Else',
+            'guid': 'com.plexapp.agents.thetvdb://78874?lang=en'})
+        show = resp.get_json()['MediaContainer']['Metadata'][0]
+        self.assertEqual((show['ratingKey'], show['score']), ('show-180', 100))
+
+    def test_paging_reads_query_parameters(self):
+        page = self.get('/library/metadata/season-180-aired-1/children?'
+                        'X-Plex-Container-Start=2&X-Plex-Container-Size=3')
+        mc = page['MediaContainer']
+        self.assertEqual((mc['offset'], mc['size'], mc['totalSize']),
+                         (2, 3, 14))
+        self.assertEqual(mc['Metadata'][0]['index'], 3)
+
+    def test_show_children_inline_are_an_object(self):
+        show = self.items('/library/metadata/show-180?includeChildren=1')[0]
+        self.assertIsInstance(show['Children'], dict)
+        self.assertEqual(show['Children']['size'], 2)
+
+    def test_images_always_a_container(self):
+        data = self.get('/library/metadata/show-999/images')
+        self.assertEqual(data['MediaContainer']['Image'], [])
+        self.get('/library/metadata/bogus/images', 404)
+
+    def test_unknown_show_is_404(self):
+        self.get('/library/metadata/show-999', 404)
+        self.get('/library/metadata/show-999/children', 404)
+
+    def test_orders_endpoint(self):
+        resp = self.client.get('/orders?show=180')
+        data = resp.get_json()
+        self.assertEqual([o['id'] for o in data['orders']],
+                         ['tvmazeAiring', 'tvmazeAlt1', 'tvmazeAlt2'])
+        self.assertEqual(self.client.get('/orders').status_code, 400)
+
+    def test_health_never_shows_credentials(self):
+        with setting(api_user='someone', api_key='secret-key'):
+            body = self.client.get('/health').get_data(as_text=True)
+        self.assertNotIn('secret-key', body)
+        self.assertNotIn('someone', body)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

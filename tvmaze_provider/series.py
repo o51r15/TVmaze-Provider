@@ -1,0 +1,918 @@
+"""The TV provider.
+
+Every show response carries a `SeasonType` array listing the orders that
+show has on TVmaze: aired, plus one entry per TVmaze alternate list (DVD
+release, verbatim order, country/streaming/broadcast/language premiere).
+Plex puts those in the show's Edit -> Advanced -> Episode ordering menu
+and sends the one chosen back as `episodeOrder` on the show request.
+Nothing chosen means aired order.
+
+After that first request Plex fetches seasons and episodes by key alone,
+with no order attached, so the order is part of the key:
+
+    show-<showId>                          e.g. show-180
+    season-<showId>-<order>-<seasonNo>     e.g. season-180-alt1-1
+    ep-<episodeId>-<order>                 e.g. ep-13005-alt1
+
+<order> is `aired` or `alt<listId>`. Keys without an order are read as
+aired.
+
+Specials have no episode number on TVmaze. When included they are put in
+season 0 and numbered in air-date order.
+"""
+import logging
+import re
+from datetime import date
+
+from flask import Blueprint, jsonify, request
+
+from .config import config, truthy
+from . import mapping, tvmaze
+
+log = logging.getLogger(__name__)
+
+SHOW, SEASON, EPISODE = 2, 3, 4
+AIRED = 'aired'
+ORDER_RE = r'(aired|alt\d+)'
+
+
+# --------------------------------------------------------------- keys / guids
+
+def show_key(show_id):
+    return 'show-%s' % mapping.safe_rating_key(show_id)
+
+
+def season_key(show_id, season_no, order=AIRED):
+    return 'season-%s-%s-%s' % (mapping.safe_rating_key(show_id),
+                                order or AIRED, season_no)
+
+
+def episode_key(episode_id, order=AIRED):
+    return 'ep-%s-%s' % (mapping.safe_rating_key(episode_id), order or AIRED)
+
+
+_KEY_PATTERNS = (
+    (re.compile(r'^season-(\d+)-%s-(\d+)$' % ORDER_RE), 'season', 1, 3, 2),
+    (re.compile(r'^season-(\d+)-(\d+)$'), 'season', 1, 2, None),
+    (re.compile(r'^ep-(\d+)-%s$' % ORDER_RE), 'episode', 1, None, 2),
+    (re.compile(r'^ep-(\d+)$'), 'episode', 1, None, None),
+    (re.compile(r'^show-(\d+)$'), 'show', 1, None, None),
+)
+NO_KEY = (None, None, None, None)
+
+
+def parse_key(rating_key):
+    """-> (kind, id, season_no|None, order). Unparseable -> NO_KEY."""
+    rating_key = mapping.text_of(rating_key)
+    for pattern, kind, id_group, season_group, order_group in _KEY_PATTERNS:
+        found = pattern.match(rating_key)
+        if not found:
+            continue
+        season_no = int(found.group(season_group)) if season_group else None
+        order = found.group(order_group) if order_group else AIRED
+        return kind, found.group(id_group), season_no, order
+    return NO_KEY
+
+
+# ------------------------------------------------------------------- ordering
+
+def to_plex_order(slug):
+    if slug == AIRED:
+        return 'tvmazeAiring'
+    return 'tvmazeAlt%s' % slug[3:]
+
+
+def from_plex_order(value):
+    """A Plex episodeOrder value -> 'aired', 'alt<N>', 'dvd' or None.
+
+    Any '...Airing' value (tvdbAiring, tmdbAiring) is aired order: a
+    library switched over from another provider keeps that setting, and
+    aired means the same thing everywhere. A DVD order from another
+    provider maps to this show's DVD release list, if it has one. Anything
+    else is not ours.
+    """
+    low = mapping.text_of(value).strip().lower()
+    if not low:
+        return None
+    if low in (AIRED, 'airing', 'official') or low.endswith('airing'):
+        return AIRED
+    found = re.match(r'^(?:tvmaze)?alt(\d+)$', low)
+    if found:
+        return 'alt%s' % found.group(1)
+    if low.endswith('dvd'):
+        return 'dvd'
+    return None
+
+
+def requested_order(source):
+    """The order Plex asked for, under either spelling, or None.
+
+    Plex's docs say `episodeOrdering`; Plex 1.43.5 actually sent
+    `episodeOrder`. Both are read.
+    """
+    if not hasattr(source, 'get'):
+        return None
+    for name in ('episodeOrder', 'episodeOrdering'):
+        value = source.get(name)
+        if value not in (None, ''):
+            return value
+    return None
+
+
+LIST_KINDS = (
+    ('dvd_release', 'dvd', 'DVD Release'),
+    ('verbatim_order', 'verbatim', 'Verbatim Order'),
+    ('country_premiere', 'country', 'Country Premiere'),
+    ('streaming_premiere', 'streaming', 'Streaming Premiere'),
+    ('broadcast_premiere', 'broadcast', 'Broadcast Premiere'),
+    ('language_premiere', 'language', 'Language Premiere'),
+)
+
+
+def list_label(row):
+    """-> (kind, label) for a TVmaze alternate list."""
+    kind, label = 'alternate', 'Alternate Order'
+    for flag, k, text in LIST_KINDS:
+        if row.get(flag):
+            kind, label = k, text
+            break
+    context = None
+    for field in ('network', 'webChannel'):
+        value = row.get(field)
+        if isinstance(value, dict) and value.get('name'):
+            context = value['name']
+            break
+    if not context and row.get('language'):
+        context = mapping.text_of(row['language'])
+    if context and kind != 'dvd':
+        label = '%s (%s)' % (label, context)
+    return kind, label
+
+
+def offered_orders(show_id):
+    """-> [(slug, label, kind)], aired first, then TVmaze's lists.
+
+    A failure reading the lists is not a failure of the show: it still
+    has aired order.
+    """
+    out = [(AIRED, 'Aired Order', AIRED)]
+    seen = {'Aired Order'}
+    for row in tvmaze.alternate_lists(show_id) or []:
+        if not isinstance(row, dict) or row.get('id') is None:
+            continue
+        kind, label = list_label(row)
+        if label in seen:
+            label = '%s %s' % (label, row['id'])
+        seen.add(label)
+        out.append(('alt%s' % row['id'], label, kind))
+    return out
+
+
+def _sequence_specials(specials):
+    """Number specials 1..n in season 0, by air date then id."""
+    def when(ep):
+        return (mapping.text_of(ep.get('airstamp') or ep.get('airdate'))
+                or '9999', ep.get('id') or 0)
+    return [{'id': mapping.text_of(ep.get('id')), 'season': 0,
+             'number': n, 'ep': ep}
+            for n, ep in enumerate(sorted(specials, key=when), 1)]
+
+
+def _wanted_special(ep):
+    kind = ep.get('type')
+    if kind == 'significant_special':
+        return config.include_specials
+    if kind == 'insignificant_special':
+        return config.include_specials and config.insignificant_specials
+    return False
+
+
+def aired_rows(show_id):
+    """Aired order as rows {id, season, number, ep}, or None on failure."""
+    episodes = tvmaze.episodes(show_id)
+    if episodes is None:
+        return None
+    rows, specials = [], []
+    for ep in episodes:
+        if not isinstance(ep, dict) or ep.get('id') is None:
+            continue
+        if ep.get('number') is None or ep.get('type', 'regular') != 'regular':
+            if _wanted_special(ep):
+                specials.append(ep)
+            continue
+        rows.append({'id': mapping.text_of(ep['id']),
+                     'season': int(ep.get('season') or 1),
+                     'number': int(ep['number']), 'ep': ep})
+    return rows + _sequence_specials(specials)
+
+
+def alt_rows(list_id):
+    """An alternate list as rows, or None on failure.
+
+    Each entry carries the list's own season and number, and the real
+    episode embedded. Where one entry covers several episodes the first
+    is used.
+    """
+    entries = tvmaze.alternate_episodes(list_id)
+    if entries is None:
+        return None
+    rows, specials = [], []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        embedded = (entry.get('_embedded') or {}).get('episodes') or []
+        ep = embedded[0] if embedded and isinstance(embedded[0], dict) \
+            else None
+        if not ep or ep.get('id') is None:
+            continue
+        if entry.get('number') is None:
+            if _wanted_special(ep):
+                specials.append(ep)
+            continue
+        rows.append({'id': mapping.text_of(ep['id']),
+                     'season': int(entry.get('season') or 1),
+                     'number': int(entry['number']), 'ep': ep})
+    return rows + _sequence_specials(specials)
+
+
+def ordered_rows(show_id, order):
+    """Rows of a show in an order. None on failure, [] when empty."""
+    if not order or order == AIRED:
+        return aired_rows(show_id)
+    return alt_rows(order[3:])
+
+
+def released_episode_ids(show_id, today=None):
+    """Ids of regular aired-order episodes already out.
+
+    Specials, and episodes with no air date or one in the future, are
+    left out: no other order can be expected to have them yet.
+    """
+    today = today or date.today().isoformat()
+    out = set()
+    for row in aired_rows(show_id) or []:
+        if row['season'] == 0:
+            continue
+        aired = mapping.date_of(row['ep'])
+        if aired and aired <= today:
+            out.add(row['id'])
+    return out
+
+
+def playable_orders(show_id):
+    """offered_orders, minus the ones that would lose episodes.
+
+    An alternate list with no episodes is never listed. With
+    TVMAZE_FULL_ORDERS_ONLY on, a list is also dropped unless it holds
+    every released aired episode.
+    """
+    out, released = [], None
+    for slug, label, kind in offered_orders(show_id):
+        if slug == AIRED:
+            out.append((slug, label, kind))
+            continue
+        rows = ordered_rows(show_id, slug)
+        if not rows:
+            continue
+        if config.full_orders_only:
+            if released is None:
+                released = released_episode_ids(show_id)
+            missing = released - {r['id'] for r in rows}
+            if missing:
+                log.debug('show %s: %s is missing %d released episode(s); '
+                          'not listed', show_id, slug, len(missing))
+                continue
+        out.append((slug, label, kind))
+    return out
+
+
+def season_type_block(show_id):
+    """The SeasonType array Plex reads to fill its episode-ordering menu."""
+    out = []
+    for slug, label, _ in playable_orders(show_id):
+        tag = label[:-len(' Order')] if label.endswith(' Order') else label
+        out.append({'id': to_plex_order(slug), 'source': 'tvmaze',
+                    'tag': tag, 'title': '%s (%s)' % (config.title, label)})
+    return out
+
+
+def seasons_from(rows):
+    counts = {}
+    for row in rows:
+        counts[row['season']] = counts.get(row['season'], 0) + 1
+    return counts
+
+
+def in_season(rows, season_no):
+    return sorted((r for r in rows if r['season'] == season_no),
+                  key=lambda r: r['number'])
+
+
+# -------------------------------------------------------------------- mapping
+
+def show_to_item(show, identifier, cast=None, crew=None, image_rows=None,
+                 season_types=None):
+    show_id = show.get('id')
+    rating_key = show_key(show_id)
+    title = mapping.text_of(show.get('name'))
+
+    item = {
+        'ratingKey': rating_key,
+        'key': '/library/metadata/%s' % rating_key,
+        'guid': '%s://show/%s' % (identifier, rating_key),
+        'type': 'show',
+        'title': title,
+    }
+
+    summary = mapping.clean_html(show.get('summary'))
+    if summary:
+        item['summary'] = summary
+    premiered = mapping.date_of(show)
+    if premiered:
+        item['originallyAvailableAt'] = premiered
+        item['year'] = int(premiered[:4])
+    if show.get('status'):
+        item['status'] = mapping.text_of(show['status'])
+
+    runtime = show.get('averageRuntime') or show.get('runtime')
+    if isinstance(runtime, int) and runtime > 0:
+        item['duration'] = runtime * 60000
+
+    for field in ('network', 'webChannel'):
+        value = show.get(field)
+        if isinstance(value, dict) and value.get('name'):
+            item['studio'] = value['name']
+            break
+
+    genres = mapping.tags_from(show.get('genres'))
+    if genres:
+        item['Genre'] = genres
+    roles = mapping.people_from(cast, crew)
+    if roles:
+        item['Role'] = roles
+    guids = mapping.external_guids(show)
+    if guids:
+        item['Guid'] = guids
+
+    images = mapping.images_for(show, image_rows, title)
+    if images:
+        item['Image'] = images
+        for img in images:
+            if img['type'] == 'coverPoster' and 'thumb' not in item:
+                item['thumb'] = img['url']
+            if img['type'] == 'background' and 'art' not in item:
+                item['art'] = img['url']
+
+    collections = []
+    if config.collections_from_networks and item.get('studio'):
+        collections.append({'tag': item['studio']})
+    if config.collections_from_genres:
+        collections.extend(genres)
+    if collections:
+        item['Collection'] = collections
+
+    if season_types:
+        item['SeasonType'] = season_types
+    return item
+
+
+def make_season(show, season_no, identifier, episode_count=None,
+                show_id=None, poster=None, order=AIRED):
+    # The id comes from the requested key so the response echoes the
+    # ratingKey Plex asked for; Plex discards one it did not request.
+    if show_id is None:
+        show_id = show.get('id')
+    rating_key = season_key(show_id, season_no, order)
+    parent_rk = show_key(show_id)
+    item = {
+        'ratingKey': rating_key,
+        'key': '/library/metadata/%s' % rating_key,
+        'guid': '%s://season/%s' % (identifier, rating_key),
+        'type': 'season',
+        'title': 'Specials' if season_no == 0 else 'Season %s' % season_no,
+        'index': int(season_no),
+        'parentRatingKey': parent_rk,
+        'parentKey': '/library/metadata/%s' % parent_rk,
+        'parentGuid': '%s://show/%s' % (identifier, parent_rk),
+        'parentTitle': mapping.text_of(show.get('name')),
+        'parentType': 'show',
+    }
+    if episode_count is not None:
+        item['leafCount'] = episode_count
+    if poster:
+        item['thumb'] = poster
+    return item
+
+
+def episode_to_item(row, identifier, order, show_id, show_name=''):
+    ep = row['ep']
+    rating_key = episode_key(row['id'], order)
+    parent_rk = season_key(show_id, row['season'], order)
+    grandparent_rk = show_key(show_id)
+    item = {
+        'ratingKey': rating_key,
+        'key': '/library/metadata/%s' % rating_key,
+        'guid': '%s://episode/%s' % (identifier, rating_key),
+        'type': 'episode',
+        'title': mapping.text_of(ep.get('name')),
+        'index': int(row['number']),
+        'parentRatingKey': parent_rk,
+        'parentKey': '/library/metadata/%s' % parent_rk,
+        'parentGuid': '%s://season/%s' % (identifier, parent_rk),
+        'parentIndex': int(row['season']),
+        'parentType': 'season',
+        'grandparentRatingKey': grandparent_rk,
+        'grandparentKey': '/library/metadata/%s' % grandparent_rk,
+        'grandparentGuid': '%s://show/%s' % (identifier, grandparent_rk),
+        'grandparentType': 'show',
+    }
+    if show_name:
+        item['grandparentTitle'] = show_name
+    summary = mapping.clean_html(ep.get('summary'))
+    if summary:
+        item['summary'] = summary
+    aired = mapping.date_of(ep)
+    if aired:
+        item['originallyAvailableAt'] = aired
+        if aired[:4].isdigit():
+            item['year'] = int(aired[:4])
+    runtime = ep.get('runtime')
+    if isinstance(runtime, int) and runtime > 0:
+        item['duration'] = runtime * 60000
+    still = mapping.image_url(ep.get('image'))
+    if still:
+        item['thumb'] = still
+        item['Image'] = [{'type': 'snapshot', 'url': still,
+                          'alt': item['title']}]
+    return item
+
+
+def show_id_of_episode(ep):
+    embedded = (ep.get('_embedded') or {}).get('show') or {}
+    if embedded.get('id'):
+        return mapping.text_of(embedded['id'])
+    href = mapping.text_of(((ep.get('_links') or {}).get('show') or {})
+                           .get('href'))
+    found = re.search(r'/shows/(\d+)', href)
+    return found.group(1) if found else None
+
+
+# ------------------------------------------------------------------- plumbing
+
+def container(items, identifier, offset=0, total=None):
+    items = items if isinstance(items, list) else [items]
+    return jsonify({'MediaContainer': {
+        'identifier': identifier,
+        'size': len(items),
+        'totalSize': len(items) if total is None else total,
+        'offset': offset,
+        'Metadata': items,
+    }})
+
+
+def paging():
+    """Plex sends X-Plex-Container-Start/Size as QUERY PARAMETERS on GETs,
+    not only as headers."""
+    def _int(name, default):
+        raw = request.args.get(name)
+        if raw is None:
+            raw = request.headers.get(name)
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return default
+
+    start = max(0, _int('X-Plex-Container-Start', 0))
+    size = _int('X-Plex-Container-Size', config.max_results)
+    # Size=0 is Plex reading totalSize cheaply; don't clamp it to 1.
+    return start, max(0, min(size, config.max_page_size))
+
+
+def children_block(items):
+    """Plex wants Children as a container object, never a bare array."""
+    return {'size': len(items), 'Metadata': items}
+
+
+def wants_children():
+    return truthy(request.args.get('includeChildren'))
+
+
+def season_posters(show_id, order):
+    """season number -> poster URL. TVmaze's season art belongs to aired
+    order, so an alternate order gets none rather than mismatched ones."""
+    if order != AIRED:
+        return {}
+    out = {}
+    for row in tvmaze.seasons(show_id) or []:
+        if not isinstance(row, dict) or row.get('number') is None:
+            continue
+        url = mapping.image_url(row.get('image'))
+        if url:
+            out[int(row['number'])] = url
+    return out
+
+
+# --------------------------------------------------------------- the provider
+
+def make_tv_provider(name, identifier, title):
+    bp = Blueprint(name, __name__)
+
+    @bp.before_request
+    def log_request():
+        log.debug('[%s] %s %s args=%s body=%s', name, request.method,
+                  request.path, request.args.to_dict(),
+                  request.get_json(silent=True) if request.method == 'POST'
+                  else None)
+
+    def choose(show_id, source=None, key_order=None):
+        """-> the order to serve, or None when Plex asked for an order
+        this show does not have (Plex's docs: return no seasons then)."""
+        if key_order:
+            return key_order
+        asked = requested_order(source) or requested_order(request.args)
+        if asked is None:
+            return AIRED
+        slug = from_plex_order(asked)
+        if slug == AIRED:
+            return AIRED
+        offered = playable_orders(show_id)
+        if slug == 'dvd':
+            for o, _, kind in offered:
+                if kind == 'dvd':
+                    return o
+        elif slug in [o for o, _, _ in offered]:
+            return slug
+        log.info('[%s] show %s: order %r not offered; serving no seasons',
+                 name, show_id, asked)
+        return None
+
+    def box(items, offset=0, total=None):
+        return container(items, identifier, offset, total)
+
+    def not_found():
+        # Never an empty 200: Plex takes an empty container as final.
+        return jsonify({'error': 'not found'}), 404
+
+    def unavailable():
+        return jsonify({'error': 'upstream unavailable',
+                        'detail': 'TVmaze did not answer; try again'}), 503
+
+    def bad_key():
+        return jsonify({'error': 'unrecognised rating key'}), 404
+
+    def load_show(show_id, with_orders=True):
+        show = tvmaze.show(show_id)
+        if not show:
+            return None
+        cast = tvmaze.cast(show_id) if config.include_cast else []
+        crew = tvmaze.crew(show_id) if (config.include_cast and
+                                        config.include_crew) else []
+        types = season_type_block(show_id) if with_orders else None
+        return show_to_item(show, identifier, cast, crew,
+                            tvmaze.images(show_id), types), show
+
+    @bp.route('', methods=['GET'])
+    @bp.route('/', methods=['GET'])
+    def manifest():
+        schemes = [{'scheme': identifier}]
+        return jsonify({'MediaProvider': {
+            'identifier': identifier,
+            'title': title,
+            'version': config.version,
+            'Types': [
+                {'type': SHOW, 'Scheme': schemes},
+                {'type': SEASON, 'Scheme': schemes},
+                {'type': EPISODE, 'Scheme': schemes},
+            ],
+            'Feature': [
+                {'type': 'metadata', 'key': '/library/metadata'},
+                {'type': 'match', 'key': '/library/metadata/matches'},
+            ],
+        }})
+
+    # ------------------------------------------------------------- matching
+
+    def show_from_hints(hints):
+        """A TVmaze show id from a guid or id hint, else None.
+
+        Our own guid is always honoured; TVMAZE_MATCH_BY_ID_HINT governs
+        the rest.
+        """
+        own = mapping.own_guid_id(hints, identifier)
+        if own:
+            return own
+        if not config.match_by_id_hint:
+            return None
+        for kind, value in mapping.external_ids(hints, identifier):
+            if kind == 'tvmaze':
+                return value
+            found = tvmaze.lookup(**{kind: value})
+            if found and found.get('id'):
+                return mapping.text_of(found['id'])
+        return None
+
+    def match_show(hints):
+        show_id = show_from_hints(hints)
+        if show_id:
+            loaded = load_show(show_id)
+            if not loaded:
+                return box([])
+            item = loaded[0]
+            item['score'] = 100
+            return box([item])
+
+        query = mapping.clean_title(mapping.hint(hints, mapping.TITLE_KEYS))
+        if not query and config.match_by_filename:
+            query = mapping.clean_title(mapping.hint(hints, mapping.FILE_KEYS))
+        if not query:
+            return box([])
+
+        results = tvmaze.search(query)
+        if results is None:
+            # A failed search is not 'no such show'.
+            return unavailable()
+        year = mapping.hint_year(hints)
+        if year:
+            # TVmaze search takes no year, so a matching premiere year is
+            # used to rank. Stable sort keeps TVmaze's order otherwise.
+            results = sorted(results, key=lambda s: mapping.text_of(
+                mapping.year_of(s)) != year)
+
+        items = []
+        for idx, show in enumerate(results):
+            rk = show_key(show['id'])
+            item = {
+                'ratingKey': rk,
+                'key': '/library/metadata/%s' % rk,
+                'guid': '%s://show/%s' % (identifier, rk),
+                'type': 'show',
+                'title': mapping.text_of(show.get('name')),
+                'score': max(1, 100 - idx * 2),
+            }
+            show_year = mapping.year_of(show)
+            if show_year:
+                item['year'] = show_year
+            summary = mapping.clean_html(show.get('summary'))
+            if summary:
+                item['summary'] = summary
+            thumb = mapping.image_url(show.get('image'), 'medium')
+            if thumb:
+                item['thumb'] = thumb
+            items.append(item)
+
+        start, size = paging()
+        # Truncate to the automatic-match cap BEFORE paging and report the
+        # true size.
+        if not hints.get('manual'):
+            items = items[:config.max_results]
+        return box(items[start:start + size], offset=start, total=len(items))
+
+    def match_season(hints):
+        show_id = show_from_hints(hints)
+        if not show_id:
+            parent = mapping.hint(hints, ('parentGuid', 'grandparentGuid'))
+            show_id = show_from_hints({'guid': parent})
+        if not show_id:
+            return box([])
+        try:
+            season_no = int(mapping.hint(hints, ('index', 'season',
+                                                 'seasonNumber')) or 0)
+        except (TypeError, ValueError):
+            season_no = 0
+
+        show = tvmaze.show(show_id)
+        if not show:
+            return box([])
+        order = choose(show_id, hints)
+        if order is None:
+            return box([])
+        rows = ordered_rows(show_id, order)
+        if rows is None:
+            return unavailable()
+        mine = in_season(rows, season_no)
+        item = make_season(show, season_no, identifier, len(mine), show_id,
+                           season_posters(show_id, order).get(season_no),
+                           order)
+        item['score'] = 100
+        # Plex sends includeChildren=1 on the season match and binds files
+        # to the children; a season without them binds nothing.
+        if truthy(hints.get('includeChildren')) or wants_children():
+            name_ = mapping.text_of(show.get('name'))
+            item['Children'] = children_block(
+                [episode_to_item(r, identifier, order, show_id, name_)
+                 for r in mine])
+        return box([item])
+
+    def match_episode(hints):
+        # Plex does not currently send a type 4 match; implemented so the
+        # route is not a silent hole.
+        for value in mapping._guid_values(hints):
+            if value.startswith(identifier + '://'):
+                kind, ident, _, order = parse_key(value.rsplit('/', 1)[-1])
+                if kind == 'episode':
+                    ep = tvmaze.episode(ident)
+                    show_id = show_id_of_episode(ep) if ep else None
+                    for row in (ordered_rows(show_id, order) or []
+                                if show_id else []):
+                        if row['id'] == ident:
+                            item = episode_to_item(row, identifier, order,
+                                                   show_id)
+                            item['score'] = 100
+                            return box([item])
+        return box([])
+
+    @bp.route('/library/metadata/matches', methods=['POST'])
+    def matches():
+        hints = request.get_json(silent=True) or {}
+        if not hints:
+            hints = request.form.to_dict() or request.args.to_dict()
+        log.debug('[%s] match hints: %s', name, hints)
+        try:
+            mtype = int(hints.get('type') or 0)
+        except (TypeError, ValueError):
+            mtype = 0
+        if mtype == SHOW:
+            return match_show(hints)
+        if mtype == SEASON:
+            return match_season(hints)
+        if mtype == EPISODE:
+            return match_episode(hints)
+        return box([])
+
+    # ------------------------------------------------------------- metadata
+
+    def season_items(show, show_id, rows, order):
+        counts = seasons_from(rows)
+        posters = season_posters(show_id, order)
+        return [make_season(show, no, identifier, counts[no], show_id,
+                            posters.get(no), order)
+                for no in sorted(counts)]
+
+    @bp.route('/library/metadata/<rating_key>', methods=['GET'])
+    def metadata(rating_key):
+        kind, ident, season_no, korder = parse_key(rating_key)
+        if kind is None:
+            return bad_key()
+
+        if kind == 'show':
+            loaded = load_show(ident)
+            if not loaded:
+                return not_found()
+            item, show = loaded
+            if wants_children():
+                order = choose(ident)
+                if order is None:
+                    item['Children'] = children_block([])
+                    return box([item])
+                rows = ordered_rows(ident, order)
+                if rows is None:
+                    return unavailable()
+                item['Children'] = children_block(
+                    season_items(show, ident, rows, order))
+            return box([item])
+
+        if kind == 'season':
+            show = tvmaze.show(ident)
+            if not show:
+                return not_found()
+            rows = ordered_rows(ident, korder)
+            if rows is None:
+                return unavailable()
+            mine = in_season(rows, season_no)
+            if not mine:
+                return not_found()
+            item = make_season(show, season_no, identifier, len(mine), ident,
+                               season_posters(ident, korder).get(season_no),
+                               korder)
+            if wants_children():
+                name_ = mapping.text_of(show.get('name'))
+                item['Children'] = children_block(
+                    [episode_to_item(r, identifier, korder, ident, name_)
+                     for r in mine])
+            return box([item])
+
+        # episode
+        ep = tvmaze.episode(ident)
+        if not ep:
+            return not_found()
+        show_id = show_id_of_episode(ep)
+        if not show_id:
+            return not_found()
+        rows = ordered_rows(show_id, korder)
+        if rows is None:
+            return unavailable()
+        name_ = mapping.text_of(((ep.get('_embedded') or {}).get('show')
+                                 or {}).get('name'))
+        for row in rows:
+            if row['id'] == ident:
+                # Use the fuller single-episode record, keep the order's
+                # season and number.
+                row = dict(row, ep=dict(row['ep'], **{
+                    k: v for k, v in ep.items() if k != '_embedded'}))
+                return box([episode_to_item(row, identifier, korder,
+                                            show_id, name_)])
+        return not_found()
+
+    @bp.route('/library/metadata/<rating_key>/children', methods=['GET'])
+    def children(rating_key):
+        kind, ident, season_no, korder = parse_key(rating_key)
+        start, size = paging()
+        if kind is None:
+            return bad_key()
+
+        if kind == 'show':
+            show = tvmaze.show(ident)
+            if not show:
+                return not_found()
+            order = choose(ident)
+            if order is None:
+                return box([], total=0)
+            rows = ordered_rows(ident, order)
+            if rows is None:
+                return unavailable()
+            seasons = season_items(show, ident, rows, order)
+            return box(seasons[start:start + size], offset=start,
+                       total=len(seasons))
+
+        if kind == 'season':
+            show = tvmaze.show(ident)
+            if not show:
+                return not_found()
+            rows = ordered_rows(ident, korder)
+            if rows is None:
+                return unavailable()
+            mine = in_season(rows, season_no)
+            if not mine:
+                return not_found()
+            name_ = mapping.text_of(show.get('name'))
+            page = [episode_to_item(r, identifier, korder, ident, name_)
+                    for r in mine[start:start + size]]
+            return box(page, offset=start, total=len(mine))
+
+        return box([], total=0)
+
+    @bp.route('/library/metadata/<rating_key>/grandchildren', methods=['GET'])
+    def grandchildren(rating_key):
+        kind, ident, _, _ = parse_key(rating_key)
+        start, size = paging()
+        if kind is None:
+            return bad_key()
+        if kind != 'show':
+            return box([], total=0)
+        show = tvmaze.show(ident)
+        if not show:
+            return not_found()
+        order = choose(ident)
+        if order is None:
+            return box([], total=0)
+        rows = ordered_rows(ident, order)
+        if rows is None:
+            return unavailable()
+        rows = sorted(rows, key=lambda r: (r['season'] == 0, r['season'],
+                                           r['number']))
+        name_ = mapping.text_of(show.get('name'))
+        page = [episode_to_item(r, identifier, order, ident, name_)
+                for r in rows[start:start + size]]
+        return box(page, offset=start, total=len(rows))
+
+    @bp.route('/library/metadata/<rating_key>/extras', methods=['GET'])
+    def extras(rating_key):
+        # Plex asks every show for extras; an empty container beats a 404.
+        return box([], total=0)
+
+    @bp.route('/library/metadata/<rating_key>/images', methods=['GET'])
+    def images(rating_key):
+        """Artwork. Plex asks for this on every show and retries a 404
+        eight times, so it always answers a container."""
+        kind, ident, season_no, korder = parse_key(rating_key)
+        if kind is None:
+            return bad_key()
+        art = []
+        if kind == 'episode':
+            ep = tvmaze.episode(ident)
+            url = mapping.image_url((ep or {}).get('image'))
+            if url:
+                art = [{'type': 'snapshot', 'url': url,
+                        'alt': mapping.text_of(ep.get('name'))}]
+        elif kind == 'season':
+            url = season_posters(ident, korder).get(season_no)
+            if url:
+                art = [{'type': 'coverPoster', 'url': url, 'alt': ''}]
+        else:
+            show = tvmaze.show(ident)
+            if show:
+                art = mapping.images_for(show, tvmaze.images(ident),
+                                         mapping.text_of(show.get('name')))
+        return jsonify({'MediaContainer': {
+            'identifier': identifier, 'size': len(art),
+            'totalSize': len(art), 'offset': 0, 'Image': art,
+        }})
+
+    @bp.route('/selftest', methods=['GET'])
+    def selftest_route():
+        from . import selftest
+        report = selftest.run(request.args.get('q') or 'Firefly',
+                              identifier=identifier)
+        return jsonify(report), 200 if report.get('status') == 'ok' else 503
+
+    return bp

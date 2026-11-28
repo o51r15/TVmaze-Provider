@@ -1,0 +1,18 @@
+services:
+  tvmaze-provider:
+    # :latest follows the newest tagged release.
+    # Pin to an exact version in production, e.g. ghcr.io/o51r15/tvmaze-provider:1.0.0
+    # Note the image tags carry no "v" prefix even though the git tags do.
+    # :dev is the development stream and will break.
+    image: ghcr.io/o51r15/tvmaze-provider:latest
+    container_name: tvmaze-provider
+    restart: unless-stopped
+    ports:
+      # 8082, so this runs alongside other providers on 8080 and 8081.
+      - "8082:8082"
+    environment:
+      - TZ=America/New_York
+    # Optional. Nothing in .env is required; see .env.example.
+    env_file:
+      - path: .env
+        required: false

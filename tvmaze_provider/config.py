@@ -1,0 +1,111 @@
+"""Configuration for the TVmaze custom metadata provider.
+
+Everything is read from environment variables: the Plex metadata provider
+API has no Plex-side preferences UI, so there is nowhere else to put
+settings.
+
+Differences from the TheTVDB provider worth knowing:
+
+* TVmaze's public API needs **no key**. TVMAZE_API_USER and
+  TVMAZE_API_KEY are optional, for Premium members who want their
+  requests sent as themselves. Leave both blank and everything still works.
+* TVmaze rate limits by IP (at least 20 calls every 10 seconds) and
+  answers 429 past that, so requests are paced in-process and a 429 is
+  waited out rather than treated as a failure.
+* TVmaze has no absolute order. The orders a show can offer are aired
+  plus whatever alternate lists TVmaze has for it (DVD release, verbatim,
+  premiere orders).
+"""
+import os
+import sys
+
+
+def truthy(value):
+    """One definition of true, for env flags and query parameters alike."""
+    return str(value).strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def _bool(name, default=False):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return truthy(raw)
+
+
+def _str(name, default=''):
+    val = os.environ.get(name)
+    return default if val is None else val
+
+
+def _int(name, default):
+    """An int setting that falls back instead of killing the process."""
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == '':
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        sys.stderr.write(
+            '%s=%r is not a number; using %d\n' % (name, raw, default))
+        return default
+
+
+class Config(object):
+    # --- upstream ---
+    api_base = _str('TVMAZE_API_BASE', 'https://api.tvmaze.com')
+    # Optional. Premium members can send their username and API key; the
+    # public endpoints this provider uses work without them.
+    api_user = _str('TVMAZE_API_USER')
+    api_key = _str('TVMAZE_API_KEY')
+    user_agent = _str('TVMAZE_USER_AGENT',
+                      'tvmaze-provider (+https://github.com/o51r15/'
+                      'TVmaze-Provider)')
+    timeout = _int('TVMAZE_TIMEOUT', 30)
+    retries = _int('TVMAZE_RETRIES', 3)
+    # TVmaze allows at least 20 calls per 10 seconds per IP.
+    rate_limit = _int('TVMAZE_RATE_LIMIT', 20)
+    rate_window = _int('TVMAZE_RATE_WINDOW', 10)
+    cache_ttl = _int('TVMAZE_CACHE_TTL', 3600)
+    # Episode lists change rarely and are what Plex asks for most.
+    episode_cache_ttl = _int('TVMAZE_EPISODE_CACHE_TTL', 86400)
+    # Plex retries a failed lookup hard; remember absences briefly.
+    negative_cache_ttl = _int('TVMAZE_NEGATIVE_CACHE_TTL', 300)
+    cache_max_entries = _int('TVMAZE_CACHE_MAX_ENTRIES', 2000)
+
+    # --- provider identity ---
+    identifier = _str('TVMAZE_IDENTIFIER', 'tv.plex.agents.custom.tvmaze')
+    title = _str('TVMAZE_TITLE', 'TVmaze')
+    version = _str('TVMAZE_VERSION', '1.0.0')
+
+    # --- ordering ---
+    # Only list an alternate order when it contains every released regular
+    # episode. Off lists partial orders too.
+    full_orders_only = _bool('TVMAZE_FULL_ORDERS_ONLY', False)
+
+    # --- specials ---
+    # TVmaze specials have no episode number. When included they go in
+    # season 0, numbered in air-date order.
+    include_specials = _bool('TVMAZE_INCLUDE_SPECIALS', True)
+    # TVmaze marks recaps, previews and the like as "insignificant".
+    insignificant_specials = _bool('TVMAZE_INSIGNIFICANT_SPECIALS', False)
+
+    # --- matching ---
+    max_results = _int('TVMAZE_MAX_RESULTS', 20)
+    max_page_size = _int('TVMAZE_MAX_PAGE_SIZE', 500)
+    match_by_id_hint = _bool('TVMAZE_MATCH_BY_ID_HINT', True)
+    match_by_filename = _bool('TVMAZE_MATCH_BY_FILENAME', True)
+    strip_path = _bool('TVMAZE_STRIP_PATH', True)
+
+    # --- metadata shaping ---
+    include_cast = _bool('TVMAZE_INCLUDE_CAST', True)
+    include_crew = _bool('TVMAZE_INCLUDE_CREW', False)
+    max_cast = _int('TVMAZE_MAX_CAST', 40)
+    collections_from_networks = _bool('TVMAZE_COLLECTIONS_FROM_NETWORKS',
+                                      False)
+    collections_from_genres = _bool('TVMAZE_COLLECTIONS_FROM_GENRES', False)
+
+    # --- service ---
+    log_level = _str('TVMAZE_LOG_LEVEL', 'INFO')
+
+
+config = Config()

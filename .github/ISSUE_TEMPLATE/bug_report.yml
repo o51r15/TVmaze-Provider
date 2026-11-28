@@ -1,0 +1,76 @@
+name: Bug report
+description: Something matched wrongly, or not at all
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before filing, open `/health`, `/tvmaze/selftest?q=<show>` and
+        `/orders?show=<tvmaze id>` on your deployment. The selftest walks
+        search, the show record, each episode order and the mapped output,
+        and names the step that failed. That usually identifies the problem
+        on its own.
+
+        If you set TVMAZE_API_KEY, don't paste it anywhere in this issue.
+
+  - type: input
+    id: version
+    attributes:
+      label: Image tag or commit
+      placeholder: "ghcr.io/o51r15/tvmaze-provider:dev, or a commit sha"
+    validations:
+      required: true
+
+  - type: input
+    id: pms
+    attributes:
+      label: Plex Media Server version
+      placeholder: "1.43.5.11079"
+    validations:
+      required: true
+
+  - type: input
+    id: order
+    attributes:
+      label: Episode order set on the show
+      description: As shown in Edit > Advanced > Episode ordering
+      placeholder: "TVmaze (Aired Order), TVmaze (DVD Release), ..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected, and what happened
+      placeholder: |
+        Show: Firefly (tvmaze 180)
+        Expected S01E01 to be Serenity under DVD Release; got The Train Job.
+    validations:
+      required: true
+
+  - type: textarea
+    id: selftest
+    attributes:
+      label: /selftest output
+      render: json
+
+  - type: textarea
+    id: health
+    attributes:
+      label: /health output
+      render: json
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Container logs around the failure
+      render: shell
+
+  - type: textarea
+    id: config
+    attributes:
+      label: Relevant TVMAZE_* settings
+      description: Leave out TVMAZE_API_KEY.
+      render: shell
+      placeholder: |
+        TVMAZE_FULL_ORDERS_ONLY=false
