@@ -113,6 +113,8 @@ Specials work the same way. TVmaze doesn't number them, so the provider numbers 
 
 A refresh doesn't re-match. Items that failed to match stay unmatched until a new scan or a manual Fix Match, so Fix Match one show to check things before doing a whole library. Plex also stores each show's list of orders and its artwork, so changes to either only show up after a Refresh Metadata on that show.
 
+If the Episode ordering menu lists another provider's orders, that's Plex, not the provider. A combined agent takes the menu from its first provider only, so put TVmaze first. And a show that's in two libraries shares one menu between them, taken from the first copy. [Troubleshooting](https://github.com/o51r15/TVmaze-Provider/wiki/Troubleshooting#the-episode-ordering-menu-shows-another-providers-orders) has the details.
+
 If the new agent isn't in the dropdown, hard-refresh Plex Web (`Ctrl+Shift+R`). The list is cached in the browser.
 
 ## Configuration
