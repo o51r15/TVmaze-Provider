@@ -194,7 +194,7 @@ class MappingTest(unittest.TestCase):
             mapping.clean_title('/tv/The.Office.US.S01E01.720p.mkv'),
             'The Office US 720p')
 
-    def test_images_poster_first_logo_kept_banner_dropped(self):
+    def test_images_poster_first_only_poster_and_background(self):
         rows = [
             {'type': 'background', 'main': False, 'resolutions': {
                 'original': {'url': 'bg-small', 'width': 10, 'height': 10}}},
@@ -210,12 +210,11 @@ class MappingTest(unittest.TestCase):
                 'original': {'url': 'poster'}}},
         ]
         got = [(i['type'], i['url']) for i in mapping.images_for({}, rows)]
-        # TVmaze's typography is the show's title logo, Plex's Logo field.
-        # Banners are left out (Plex drops them), and so are untyped images.
+        # Typography is a flat JPG, not a transparent logo, banners are
+        # dropped by Plex, and untyped images could be anything.
         self.assertEqual(got, [('coverPoster', 'poster'),
                                ('background', 'bg-big'),
-                               ('background', 'bg-small'),
-                               ('clearLogo', 'logo')])
+                               ('background', 'bg-small')])
 
     def test_people_cap_and_crew_off_by_default(self):
         cast = [{'person': {'name': 'P%d' % i}} for i in range(5)]

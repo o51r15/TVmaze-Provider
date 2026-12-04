@@ -230,15 +230,13 @@ def hint_year(hints):
 
 # ------------------------------------------------------------------- imagery
 
-# TVmaze image types -> Plex image types. 'typography' is the show's title
-# logo, which Plex fills its Logo field from as 'clearLogo'. Banners are
-# left out: 'banner' isn't a type Plex keeps from a provider, and it drops
-# every one it's sent. Untyped images could be anything, so they're left
-# out too. TVmaze has nothing square for Plex's Square Art.
-IMAGE_TYPE_MAP = {'poster': 'coverPoster', 'background': 'background',
-                  'typography': 'clearLogo'}
-TYPE_ORDER = {'coverPoster': 0, 'background': 1, 'snapshot': 2,
-              'clearLogo': 3}
+# TVmaze image types -> Plex image types. Only posters and backgrounds have
+# a match. 'typography' looks like a logo but is a flat JPG, black text on
+# white, so as Plex's Logo (clearLogo, which expects a transparent PNG) it
+# shows as a white box. Banners are dropped by Plex, untyped images could be
+# anything, and TVmaze has nothing square for Square Art.
+IMAGE_TYPE_MAP = {'poster': 'coverPoster', 'background': 'background'}
+TYPE_ORDER = {'coverPoster': 0, 'background': 1, 'snapshot': 2}
 
 
 def _area(row):

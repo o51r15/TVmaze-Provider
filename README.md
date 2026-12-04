@@ -23,7 +23,7 @@ Plex's built-in TV agents use TMDB, and from 3 December 2026 TheTVDB is gone fro
 
 ## What it does
 
-Plex sends a match request with whatever it knows about a show: title, year, filename, sometimes an id. The provider finds the show on TVmaze and returns the show, its seasons and episodes, with titles, summaries, air dates, runtimes, cast, genres, network, posters, backgrounds, the show's logo where TVmaze has one, and episode stills.
+Plex sends a match request with whatever it knows about a show: title, year, filename, sometimes an id. The provider finds the show on TVmaze and returns the show, its seasons and episodes, with titles, summaries, air dates, runtimes, cast, genres, network, posters, backgrounds and episode stills.
 
 Each show also tells Plex which episode orders it has. That's aired order, plus any alternate list TVmaze has for the show, such as a DVD release order. Plex lists them under the show's **Edit → Advanced → Episode ordering**, and you pick one per show.
 
@@ -45,7 +45,7 @@ TVmaze has no absolute order. If you need absolute numbering for anime, this isn
 - Matches by TVmaze, TheTVDB or IMDb id as well as by title. `{tvmaze-180}`, `{tvdb-78874}` or `{imdb-tt0303461}` in a folder name pins a show, and the `tvdb://`, `imdb://` and HAMA guids left by other agents are used too, so a library moving over keeps its matches. When a season comes in with no id the provider can read, such as Plex's own `plex://` ids, its show is found by title or folder name instead
 - An episode order set by another provider carries over: aired stays aired, and a TheTVDB DVD order picks the show's TVmaze DVD release list if it has one
 - Specials in season 0, in air-date order. Recaps and previews, which TVmaze marks as insignificant, are left out unless you ask for them
-- The show's title logo for Plex's Logo field, where TVmaze has one. Few shows do, so a fanart.tv provider under this one in the agent fills the gaps. TVmaze has no square art, so Square Art is left to Plex or another provider. Banners aren't sent, since Plex drops them
+- Posters and backgrounds only. TVmaze has nothing that works as Plex's Logo or Square Art (its title images are flat JPGs, not transparent logos), so a fanart.tv provider under this one in the agent is the place for those. Banners aren't sent, since Plex drops them
 - Requests paced to stay under TVmaze's rate limit, and a 429 waited out rather than passed on to Plex
 - Caching in tiers: an hour for most things, a day for episode lists
 - When TVmaze is down, Plex gets a 503 rather than an empty answer. Plex trusts an empty answer and quietly switches the library back to its built-in agent
