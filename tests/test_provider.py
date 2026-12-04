@@ -82,10 +82,21 @@ ALT = {'1': DVD, '2': PARTIAL, '3': []}
 
 SHOW = {'id': 180, 'name': 'Firefly', 'premiered': '2002-09-20',
         'status': 'Ended', 'averageRuntime': 64, 'genres': ['Drama'],
-        'network': {'name': 'FOX'},
+        'network': {'name': 'FOX', 'country': {'name': 'United States'}},
         'externals': {'thetvdb': 78874, 'imdb': 'tt0303461'},
         'image': {'medium': 'pm', 'original': 'po'},
         'summary': '<p>Five hundred years in the future.</p>'}
+
+
+# What TVmaze embeds in every episode record here.
+GUESTS = {
+    'guestcast': [{'person': {'name': 'Mark Sheppard'},
+                   'character': {'name': 'Badger'}}],
+    'guestcrew': [{'guestCrewType': 'Writer',
+                   'person': {'name': 'Joss Whedon'}},
+                  {'guestCrewType': 'Director',
+                   'person': {'name': 'Joss Whedon'}}],
+}
 
 
 def stub_client(**override):
@@ -94,14 +105,21 @@ def stub_client(**override):
         'cast': lambda sid: [{'person': {'name': 'Nathan Fillion',
                                          'image': {'original': 'nf'}},
                               'character': {'name': 'Mal'}}],
-        'crew': lambda sid: [],
+        'crew': lambda sid: [{'type': 'Creator',
+                              'person': {'name': 'Joss Whedon'}},
+                             {'type': 'Casting',
+                              'person': {'name': 'Amy Britt'}}],
         'images': lambda sid: [],
-        'seasons': lambda sid: [{'number': 1, 'image': {'original': 's1'}}],
+        'seasons': lambda sid: [{'number': 1, 'image': {'original': 's1'},
+                                 'name': '', 'premiereDate': '2002-09-20',
+                                 'summary': '<p>Mal and his crew.</p>'}],
+        'theme_url': lambda tvdb_id: 'theme-%s' % tvdb_id
+        if str(tvdb_id) == '78874' else None,
         'episodes': lambda sid: list(AIRED) if str(sid) == '180' else None,
         'alternate_lists': lambda sid: LISTS.get(int(sid), []),
         'alternate_episodes': lambda lid: ALT.get(str(lid)),
         'episode': lambda eid: dict(
-            EP_BY_ID[int(eid)], _embedded={'show': SHOW})
+            EP_BY_ID[int(eid)], _embedded={'show': SHOW, **GUESTS})
         if int(eid) in EP_BY_ID else None,
         'search': lambda q: [dict(SHOW, _score=10)],
         'lookup': lambda thetvdb=None, imdb=None: SHOW
@@ -216,16 +234,52 @@ class MappingTest(unittest.TestCase):
                                ('background', 'bg-big'),
                                ('background', 'bg-small')])
 
-    def test_people_cap_and_crew_off_by_default(self):
+    def test_people_split_by_job(self):
         cast = [{'person': {'name': 'P%d' % i}} for i in range(5)]
-        crew = [{'type': 'Creator', 'person': {'name': 'Joss'}}]
+        crew = [{'type': 'Creator', 'person': {'name': 'Joss'}},
+                {'type': 'Executive Producer', 'person': {'name': 'Tim'}},
+                {'type': 'Producer', 'person': {'name': 'Gareth'}},
+                {'type': 'Casting', 'person': {'name': 'Amy'}},
+                {'type': 'Associate Producer', 'person': {'name': 'Lisa'}}]
         with setting(max_cast=3):
-            self.assertEqual(len(mapping.people_from(cast, crew)), 3)
-        self.assertNotIn('Joss', [r['tag'] for r in
-                                  mapping.people_from(cast, crew)])
-        with setting(include_crew=True):
-            self.assertIn({'tag': 'Joss', 'order': 6, 'role': 'Creator'},
-                          mapping.people_from(cast, crew))
+            out = mapping.people_by_job(cast, crew)
+        # The cap is the cast's only; crew never lands in the cast.
+        self.assertEqual([r['tag'] for r in out['Role']], ['P0', 'P1', 'P2'])
+        self.assertEqual(out['Writer'],
+                         [{'tag': 'Joss', 'order': 1, 'role': 'Creator'}])
+        self.assertEqual(out['Producer'],
+                         [{'tag': 'Tim', 'order': 1,
+                           'role': 'Executive Producer'},
+                          {'tag': 'Gareth', 'order': 2}])
+        # Jobs with no Plex heading are left out.
+        self.assertNotIn('Amy', str(out))
+        self.assertNotIn('Lisa', str(out))
+        with setting(include_crew=False):
+            self.assertEqual(sorted(mapping.people_by_job(cast, crew)),
+                             ['Role'])
+        with setting(include_cast=False):
+            self.assertNotIn('Role', mapping.people_by_job(cast, crew))
+
+    def test_guest_crew_and_two_characters(self):
+        cast = [{'person': {'name': 'Nathan'}, 'character': {'name': 'Mal'}},
+                {'person': {'name': 'Nathan'}, 'character': {'name': 'Twin'}}]
+        crew = [{'guestCrewType': 'Writer', 'person': {'name': 'Joss'}},
+                {'guestCrewType': 'Director', 'person': {'name': 'Joss'}},
+                {'guestCrewType': 'Writer', 'person': {'name': 'Joss'}}]
+        out = mapping.people_by_job(cast, crew)
+        self.assertEqual(out['Role'], [{'tag': 'Nathan', 'order': 1,
+                                        'role': 'Mal / Twin'}])
+        self.assertEqual(out['Writer'], [{'tag': 'Joss', 'order': 1}])
+        self.assertEqual(out['Director'], [{'tag': 'Joss', 'order': 1}])
+
+    def test_network_and_country(self):
+        self.assertEqual(mapping.network_and_country(SHOW),
+                         {'Network': [{'tag': 'FOX'}],
+                          'Country': [{'tag': 'United States'}]})
+        streaming = {'network': None, 'webChannel': {
+            'name': 'Apple TV', 'country': None}}
+        self.assertEqual(mapping.network_and_country(streaming),
+                         {'Network': [{'tag': 'Apple TV'}]})
 
 
 # ---------------------------------------------------------------------- keys
@@ -590,6 +644,118 @@ class ProviderTest(unittest.TestCase):
             body = self.client.get('/health').get_data(as_text=True)
         self.assertNotIn('secret-key', body)
         self.assertNotIn('someone', body)
+
+    # ---- 1.2.0: theme, network, crew, season details, episode people
+
+    def test_show_theme_network_country_and_crew(self):
+        show = self.items('/library/metadata/show-180')[0]
+        self.assertEqual(show['theme'], 'theme-78874')
+        self.assertEqual(show['Network'], [{'tag': 'FOX'}])
+        self.assertEqual(show['Country'], [{'tag': 'United States'}])
+        self.assertEqual(show['Writer'], [{'tag': 'Joss Whedon',
+                                           'order': 1, 'role': 'Creator'}])
+        self.assertEqual([r['tag'] for r in show['Role']],
+                         ['Nathan Fillion'])
+        self.assertNotIn('Amy Britt', str(show))
+
+    def test_no_theme_switch(self):
+        with setting(theme_music=False), \
+                mock.patch.object(tvmaze, 'theme_url',
+                                  wraps=lambda tvdb_id: None):
+            show = self.items('/library/metadata/show-180')[0]
+        self.assertNotIn('theme', show)
+
+    def test_season_details_in_aired_order_only(self):
+        season = self.items('/library/metadata/season-180-aired-1')[0]
+        self.assertEqual(season['title'], 'Season 1')
+        self.assertEqual(season['summary'], 'Mal and his crew.')
+        self.assertEqual(season['originallyAvailableAt'], '2002-09-20')
+        self.assertEqual(season['year'], 2002)
+        self.assertEqual(season['thumb'], 's1')
+        alt = self.items('/library/metadata/season-180-alt1-1')[0]
+        for field in ('summary', 'originallyAvailableAt', 'thumb'):
+            self.assertNotIn(field, alt)
+        children = self.items('/library/metadata/show-180/children')
+        one = [c for c in children if c['index'] == 1][0]
+        self.assertEqual(one['summary'], 'Mal and his crew.')
+
+    def test_named_season_keeps_its_name(self):
+        named = [{'number': 1, 'name': 'Book One: Water', 'summary': '',
+                  'premiereDate': None, 'image': None}]
+        with mock.patch.object(tvmaze, 'seasons', lambda sid: named):
+            season = self.items('/library/metadata/season-180-aired-1')[0]
+        self.assertEqual(season['title'], 'Book One: Water')
+        self.assertNotIn('summary', season)
+        self.assertNotIn('originallyAvailableAt', season)
+
+    def test_single_episode_has_guests(self):
+        ep = self.items('/library/metadata/ep-13005-aired')[0]
+        self.assertEqual(ep['Role'], [{'tag': 'Mark Sheppard', 'order': 1,
+                                       'role': 'Badger'}])
+        self.assertEqual(ep['Writer'], [{'tag': 'Joss Whedon', 'order': 1}])
+        self.assertEqual(ep['Director'],
+                         [{'tag': 'Joss Whedon', 'order': 1}])
+
+    def test_episode_lists_get_guests_only_when_asked(self):
+        path = '/library/metadata/season-180-aired-1/children'
+        calls = []
+
+        def counted(eid):
+            calls.append(eid)
+            return dict(EP_BY_ID[int(eid)], _embedded=dict(GUESTS))
+
+        with mock.patch.object(tvmaze, 'episode', counted):
+            plain = self.items(path)
+            self.assertNotIn('Role', plain[0])
+            self.assertEqual(calls, [])
+            with setting(episode_people=True):
+                rich = self.items(path)
+        self.assertEqual(rich[0]['Role'][0]['tag'], 'Mark Sheppard')
+        self.assertEqual(len(calls), len(rich))
+
+    def test_failed_episode_people_call_never_fails_the_list(self):
+        path = '/library/metadata/season-180-aired-1/children'
+        with mock.patch.object(tvmaze, 'episode', lambda eid: None), \
+                setting(episode_people=True):
+            items = self.items(path)
+        self.assertTrue(items)
+        self.assertNotIn('Role', items[0])
+
+
+class ThemeTest(unittest.TestCase):
+    def setUp(self):
+        tvmaze.cache_clear()
+        self.sess = mock.Mock()
+        patcher = mock.patch.object(tvmaze, '_session',
+                                    return_value=self.sess)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_found_is_remembered(self):
+        self.sess.head.return_value = FakeResp(200)
+        url = 'https://tvthemes.plexapp.com/78874.mp3'
+        self.assertEqual(tvmaze.theme_url(78874), url)
+        self.assertEqual(tvmaze.theme_url(78874), url)
+        self.assertEqual(self.sess.head.call_count, 1)
+
+    def test_missing_is_remembered(self):
+        self.sess.head.return_value = FakeResp(404)
+        self.assertIsNone(tvmaze.theme_url(1))
+        self.assertIsNone(tvmaze.theme_url(1))
+        self.assertEqual(self.sess.head.call_count, 1)
+
+    def test_error_is_not_remembered(self):
+        import requests
+        self.sess.head.side_effect = requests.ConnectionError('down')
+        self.assertIsNone(tvmaze.theme_url(2))
+        self.assertIsNone(tvmaze.theme_url(2))
+        self.assertEqual(self.sess.head.call_count, 2)
+
+    def test_no_id_or_switched_off_asks_nothing(self):
+        self.assertIsNone(tvmaze.theme_url(''))
+        with setting(theme_music=False):
+            self.assertIsNone(tvmaze.theme_url(78874))
+        self.sess.head.assert_not_called()
 
 
 # ------------------------------------------------------------------ fanart.tv

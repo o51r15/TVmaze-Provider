@@ -75,7 +75,7 @@ class Config(object):
     # --- provider identity ---
     identifier = _str('TVMAZE_IDENTIFIER', 'tv.plex.agents.custom.tvmaze')
     title = _str('TVMAZE_TITLE', 'TVmaze')
-    version = _str('TVMAZE_VERSION', '1.1.0')
+    version = _str('TVMAZE_VERSION', '1.2.0')
 
     # --- ordering ---
     # Only list an alternate order when it contains every released regular
@@ -98,7 +98,19 @@ class Config(object):
 
     # --- metadata shaping ---
     include_cast = _bool('TVMAZE_INCLUDE_CAST', True)
-    include_crew = _bool('TVMAZE_INCLUDE_CREW', False)
+    # Creators, writers, directors and producers, each under their own
+    # heading. Other crew (casting, art direction, associate producers)
+    # has no Plex heading and is never sent.
+    include_crew = _bool('TVMAZE_INCLUDE_CREW', True)
+    # Guest stars, directors and writers on episodes in season lists. One
+    # extra TVmaze call per episode (cached a day), against TVmaze's rate
+    # limit, so it's off; a single-episode refresh gets them either way.
+    episode_people = _bool('TVMAZE_EPISODE_PEOPLE', False)
+    # Theme music from Plex's own theme library, keyed by the TheTVDB id
+    # TVmaze has for most shows. Each show is checked at most once a week.
+    theme_music = _bool('TVMAZE_THEME_MUSIC', True)
+    theme_base = _str('TVMAZE_THEME_BASE', 'https://tvthemes.plexapp.com')
+    theme_cache_ttl = _int('TVMAZE_THEME_CACHE_TTL', 604800)
     max_cast = _int('TVMAZE_MAX_CAST', 40)
     collections_from_networks = _bool('TVMAZE_COLLECTIONS_FROM_NETWORKS',
                                       False)

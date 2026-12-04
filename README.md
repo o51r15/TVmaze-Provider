@@ -23,7 +23,7 @@ Plex's built-in TV agents use TMDB, and from 3 December 2026 TheTVDB is gone fro
 
 ## What it does
 
-Plex sends a match request with whatever it knows about a show: title, year, filename, sometimes an id. The provider finds the show on TVmaze and returns the show, its seasons and episodes, with titles, summaries, air dates, runtimes, cast, genres, network, posters, backgrounds and episode stills.
+Plex sends a match request with whatever it knows about a show: title, year, filename, sometimes an id. The provider finds the show on TVmaze and returns the show, its seasons and episodes, with titles, summaries, air dates, runtimes, cast and crew, genres, network and country, theme music, posters, backgrounds and episode stills.
 
 Each show also tells Plex which episode orders it has. That's aired order, plus any alternate list TVmaze has for the show, such as a DVD release order. Plex lists them under the show's **Edit → Advanced → Episode ordering**, and you pick one per show.
 
@@ -45,12 +45,16 @@ TVmaze has no absolute order. If you need absolute numbering for anime, this isn
 - Matches by TVmaze, TheTVDB or IMDb id as well as by title. `{tvmaze-180}`, `{tvdb-78874}` or `{imdb-tt0303461}` in a folder name pins a show, and the `tvdb://`, `imdb://` and HAMA guids left by other agents are used too, so a library moving over keeps its matches. When a season comes in with no id the provider can read, such as Plex's own `plex://` ids, its show is found by title or folder name instead
 - An episode order set by another provider carries over: aired stays aired, and a TheTVDB DVD order picks the show's TVmaze DVD release list if it has one
 - Specials in season 0, in air-date order. Recaps and previews, which TVmaze marks as insignificant, are left out unless you ask for them
+- Theme music from Plex's own theme library, for any show TVmaze has a TheTVDB id for
+- Cast, plus crew under their own headings: creators and writers under Writer, directors under Director, executive producers and producers under Producer. The network and its country fill Plex's Network and Country
+- Season summaries and premiere dates, and a season's own name where it has one ("Book One: Water")
+- Each episode's guest stars, writers and directors. Always on a single-episode refresh; for whole shows, turn on `TVMAZE_EPISODE_PEOPLE` (it costs one TVmaze call per episode)
 - Optional fanart.tv artwork. With a free fanart.tv API key, fanart.tv's posters, backgrounds, logos and square art are added to TVmaze's, and Plex lists them under the show's **Edit → Poster / Background / Logo / Square Art**. TVmaze's own poster stays the default. Without a key you get TVmaze's posters and backgrounds only; TVmaze has nothing usable as a logo or square art. Banners aren't sent, since Plex drops them
 - Requests paced to stay under TVmaze's rate limit, and a 429 waited out rather than passed on to Plex
 - Caching in tiers: an hour for most things, a day for episode lists
 - When TVmaze is down, Plex gets a 503 rather than an empty answer. Plex trusts an empty answer and quietly switches the library back to its built-in agent
 - A self-test endpoint that walks through search, the show, each order and the mapped output, and tells you which step broke
-- Docker images on GHCR, non-root, with a healthcheck
+- Docker images on GHCR for amd64 and arm64, non-root, with a healthcheck, and a Windows exe on each release
 
 ## Quick start
 
@@ -76,7 +80,7 @@ To update: `docker compose pull && docker compose up -d`
 ```yaml
 services:
   tvmaze-provider:
-    image: ghcr.io/o51r15/tvmaze-provider:latest   # or pin a version, e.g. :1.1.0
+    image: ghcr.io/o51r15/tvmaze-provider:latest   # or pin a version, e.g. :1.2.0
     container_name: tvmaze-provider
     restart: unless-stopped
     ports:
@@ -89,6 +93,10 @@ services:
 ```
 
 `required: false` needs Docker Compose 2.24 or later. On an older version, drop the `env_file` block or create an empty `.env`.
+
+### Windows
+
+No Docker? Each release from 1.2.0 has `tvmaze-provider-<version>-windows.exe` attached. Put it in a folder of its own and run it. It needs no key, so it starts straight away and serves on port 8082; its settings go in `tvmaze-provider.env`, which it writes next to itself on first run. [windows/README.md](windows/README.md) has the details, including running it next to the Docker provider.
 
 ### From source
 
@@ -132,7 +140,9 @@ Everything is an environment variable, and none of them are required.
 | `TVMAZE_FULL_ORDERS_ONLY` | `false` | `true` only lists an alternate order if it has every released episode |
 | `TVMAZE_INCLUDE_SPECIALS` | `true` | Put specials in season 0 |
 | `TVMAZE_INSIGNIFICANT_SPECIALS` | `false` | Include the recaps and previews TVmaze marks as insignificant |
-| `TVMAZE_INCLUDE_CREW` | `false` | Add crew to the cast list. TVmaze's crew lists are long |
+| `TVMAZE_INCLUDE_CREW` | `true` | Creators, writers, directors and producers, each under their own heading |
+| `TVMAZE_EPISODE_PEOPLE` | `false` | Guest stars, writers and directors on every episode of a show refresh. One TVmaze call per episode |
+| `TVMAZE_THEME_MUSIC` | `true` | Theme music from Plex's theme library |
 | `TVMAZE_MATCH_BY_ID_HINT` | `true` | Use `{tvmaze-…}`, `{tvdb-…}` and `{imdb-…}` hints and other agents' guids |
 | `TVMAZE_RATE_LIMIT` | `20` | Calls allowed per `TVMAZE_RATE_WINDOW` seconds (default 10) |
 
@@ -152,9 +162,9 @@ More on the **[Endpoints](https://github.com/o51r15/TVmaze-Provider/wiki/Endpoin
 |---|---|---|
 | `ghcr.io/o51r15/tvmaze-provider:dev` | On every push to `main` | Yes, follows the latest commit |
 | `ghcr.io/o51r15/tvmaze-provider:latest` | On tagged releases | Yes, follows the newest release |
-| `ghcr.io/o51r15/tvmaze-provider:1.1.0` | For that release | No. Pin to this |
+| `ghcr.io/o51r15/tvmaze-provider:1.2.0` | For that release | No. Pin to this |
 
-Images are built for `linux/amd64` and `linux/arm64`, so the same tag works on a Raspberry Pi, an Apple silicon Mac or an ARM NAS. Image tags have no `v` in front, even though git tags do: `git tag v1.1.0` builds `:1.1.0`. `:dev` is where changes land first and can break.
+Images are built for `linux/amd64` and `linux/arm64`, so the same tag works on a Raspberry Pi, an Apple silicon Mac or an ARM NAS. Image tags have no `v` in front, even though git tags do: `git tag v1.2.0` builds `:1.2.0`. `:dev` is where changes land first and can break.
 
 ## Tests
 
@@ -162,17 +172,17 @@ Images are built for `linux/amd64` and `linux/arm64`, so the same tag works on a
 python3 tests/test_provider.py
 ```
 
-60 tests. TVmaze and fanart.tv are stubbed, so they run offline. They cover the config fallbacks, every id and guid form matching understands, seasons whose show has to be found by title, HTML in summaries, the rate limiter and 429 handling, the cache, how episode orders and specials are listed, requested and carried in keys, and how fanart.tv art is picked, ordered and kept out of the way when fanart.tv is down.
+73 tests. TVmaze, fanart.tv and Plex's theme library are stubbed, so they run offline. They cover the config fallbacks, every id and guid form matching understands, seasons whose show has to be found by title, HTML in summaries, the rate limiter and 429 handling, the cache, how episode orders and specials are listed, requested and carried in keys, how cast and crew are split by job, season details, episode guests, theme lookups, and how fanart.tv art is picked, ordered and kept out of the way when fanart.tv is down.
 
 ## Requirements
 
 - Plex Media Server 1.43.0 or later. Custom metadata providers don't exist before that
-- Docker, or Python 3.9+ to run from source
+- Docker, the Windows exe, or Python 3.9+ to run from source
 - Plex has to be able to reach the service over the network
 
 ## Tech stack
 
-Python 3.9+ (`python:3.15-slim` in the image), Flask, gunicorn, `requests`, an in-process cache, and GitHub Actions publishing to GHCR.
+Python 3.9+ (`python:3.15-slim` in the image), Flask, gunicorn (waitress and PyInstaller for the Windows exe), `requests`, an in-process cache, and GitHub Actions publishing to GHCR and the releases.
 
 ## Links
 

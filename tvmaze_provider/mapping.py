@@ -273,46 +273,83 @@ def images_for(show, image_rows=None, title=''):
 
 # ------------------------------------------------------------------- people
 
-def people_from(cast_rows, crew_rows=None):
-    """Plex Role entries from TVmaze cast (and optionally crew)."""
-    if not config.include_cast:
-        return []
-    roles = []
-    for row in cast_rows or []:
-        if not isinstance(row, dict):
-            continue
-        person = row.get('person') or {}
-        name = text_of(person.get('name')).strip()
-        if not name:
-            continue
-        entry = {'tag': name, 'order': len(roles) + 1}
-        role = text_of((row.get('character') or {}).get('name')).strip()
+# TVmaze crew types -> Plex people arrays. Anything not listed (casting,
+# art director, associate and line producers, ...) has no Plex heading
+# and is left out; TVmaze's crew lists are long.
+JOB_ARRAYS = {
+    'Creator': 'Writer', 'Developer': 'Writer', 'Writer': 'Writer',
+    'Story By': 'Writer', 'Teleplay By': 'Writer',
+    'Director': 'Director',
+    'Executive Producer': 'Producer', 'Producer': 'Producer',
+    'Showrunner': 'Producer',
+}
+
+
+def people_by_job(cast_rows, crew_rows=None):
+    """Plex Role, Director, Writer and Producer arrays from TVmaze cast and
+    crew rows: a show's cast and crew, or an episode's guest cast and guest
+    crew (whose job is under `guestCrewType`).
+
+    Before 1.2.0 crew, when it was on at all, went into Role, so a show's
+    creator appeared in the cast as an actor. Now actors are the cast, with
+    their character and photo, and crew go under their own heading.
+    TVMAZE_MAX_CAST caps the cast only; TVMAZE_INCLUDE_CAST and
+    TVMAZE_INCLUDE_CREW switch each side off.
+    """
+    out = {}
+    seen = {}
+
+    def add(array, name, role, thumb):
+        if (array, name) in seen:
+            # One person, one entry per heading. An actor with two
+            # characters keeps both, as "A / B"; a creator who is also the
+            # writer stays one writer.
+            entry = seen[(array, name)]
+            if array == 'Role' and role and \
+                    role not in entry.get('role', '').split(' / '):
+                entry['role'] = (entry['role'] + ' / ' + role
+                                 if entry.get('role') else role)
+            return
+        entries = out.setdefault(array, [])
+        if array == 'Role' and len(entries) >= config.max_cast:
+            return
+        entry = {'tag': name, 'order': len(entries) + 1}
         if role:
             entry['role'] = role
-        thumb = image_url(person.get('image')) or \
-            image_url((row.get('character') or {}).get('image'))
         if thumb:
             entry['thumb'] = thumb
-        roles.append(entry)
-        if len(roles) >= config.max_cast:
-            return roles
-    if config.include_crew:
-        for row in crew_rows or []:
+        entries.append(entry)
+        seen[(array, name)] = entry
+
+    if config.include_cast:
+        for row in cast_rows or []:
             if not isinstance(row, dict):
                 continue
             person = row.get('person') or {}
             name = text_of(person.get('name')).strip()
             if not name:
                 continue
-            entry = {'tag': name, 'order': len(roles) + 1,
-                     'role': text_of(row.get('type')).strip() or 'Crew'}
-            thumb = image_url(person.get('image'))
-            if thumb:
-                entry['thumb'] = thumb
-            roles.append(entry)
-            if len(roles) >= config.max_cast:
-                break
-    return roles
+            character = row.get('character') or {}
+            add('Role', name, text_of(character.get('name')).strip(),
+                image_url(person.get('image')) or
+                image_url(character.get('image')))
+    if config.include_crew:
+        for row in crew_rows or []:
+            if not isinstance(row, dict):
+                continue
+            person = row.get('person') or {}
+            name = text_of(person.get('name')).strip()
+            job = text_of(row.get('type') or
+                          row.get('guestCrewType')).strip()
+            array = JOB_ARRAYS.get(job)
+            if not name or not array:
+                continue
+            # The job is the role where the heading doesn't already say
+            # it: "Creator" under Writer, "Executive Producer" under
+            # Producer.
+            add(array, name, job if job != array else '',
+                image_url(person.get('image')))
+    return out
 
 
 def tags_from(values, limit=None):
@@ -325,6 +362,23 @@ def tags_from(values, limit=None):
             out.append({'tag': name})
         if limit and len(out) >= limit:
             break
+    return out
+
+
+def network_and_country(show):
+    """Plex Network and Country arrays from a show's network or, for a
+    streaming show, its web channel."""
+    out = {}
+    for field in ('network', 'webChannel'):
+        value = (show or {}).get(field)
+        if not isinstance(value, dict):
+            continue
+        name = text_of(value.get('name')).strip()
+        if name and 'Network' not in out:
+            out['Network'] = [{'tag': name}]
+        country = text_of((value.get('country') or {}).get('name')).strip()
+        if country and 'Country' not in out:
+            out['Country'] = [{'tag': country}]
     return out
 
 

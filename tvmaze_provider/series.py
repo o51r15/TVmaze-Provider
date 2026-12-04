@@ -347,12 +347,14 @@ def show_to_item(show, identifier, cast=None, crew=None, image_rows=None,
     genres = mapping.tags_from(show.get('genres'))
     if genres:
         item['Genre'] = genres
-    roles = mapping.people_from(cast, crew)
-    if roles:
-        item['Role'] = roles
+    item.update(mapping.network_and_country(show))
+    item.update(mapping.people_by_job(cast, crew))
     guids = mapping.external_guids(show)
     if guids:
         item['Guid'] = guids
+    theme = tvmaze.theme_url(fanart.tvdb_id_of(show))
+    if theme:
+        item['theme'] = theme
 
     images = mapping.images_for(show, image_rows, title) + \
         fanart.show_images(show, title)
@@ -378,7 +380,9 @@ def show_to_item(show, identifier, cast=None, crew=None, image_rows=None,
 
 
 def make_season(show, season_no, identifier, episode_count=None,
-                show_id=None, poster=None, order=AIRED):
+                show_id=None, info=None, order=AIRED):
+    """A Plex season. `info` is TVmaze's season record (season_rows), for
+    the poster, name, summary and premiere date; aired order only."""
     # The id comes from the requested key so the response echoes the
     # ratingKey Plex asked for; Plex discards one it did not request.
     if show_id is None:
@@ -400,8 +404,22 @@ def make_season(show, season_no, identifier, episode_count=None,
     }
     if episode_count is not None:
         item['leafCount'] = episode_count
-    if poster:
-        item['thumb'] = poster
+    if isinstance(info, dict):
+        poster = mapping.image_url(info.get('image'))
+        if poster:
+            item['thumb'] = poster
+        # TVmaze names a season only when it has a name of its own
+        # ("Book One: Water"); otherwise it stays "Season N".
+        name = mapping.text_of(info.get('name')).strip()
+        if name and season_no != 0:
+            item['title'] = name
+        summary = mapping.clean_html(info.get('summary'))
+        if summary:
+            item['summary'] = summary
+        premiered = mapping.text_of(info.get('premiereDate')).strip()
+        if re.match(r'^\d{4}-\d{2}-\d{2}$', premiered):
+            item['originallyAvailableAt'] = premiered
+            item['year'] = int(premiered[:4])
     return item
 
 
@@ -445,7 +463,42 @@ def episode_to_item(row, identifier, order, show_id, show_name=''):
         item['thumb'] = still
         item['Image'] = [{'type': 'snapshot', 'url': still,
                           'alt': item['title']}]
+    # Guest stars, directors and writers, when the episode record carries
+    # them: always on a single-episode request, and in lists with
+    # TVMAZE_EPISODE_PEOPLE on.
+    guests = ep.get('_embedded') or {}
+    if guests.get('guestcast') or guests.get('guestcrew'):
+        item.update(mapping.people_by_job(guests.get('guestcast'),
+                                          guests.get('guestcrew')))
     return item
+
+
+def with_people(rows):
+    """rows with each episode's guest cast and crew, when
+    TVMAZE_EPISODE_PEOPLE is on.
+
+    TVmaze's episode lists carry no people; each episode's own record does.
+    Plex refreshes a show from these lists without fetching each episode,
+    so this is the only way guest stars, directors and writers reach it on
+    a show refresh. One paced call per episode in the page, cached a day
+    and shared with single-episode requests. A failed call leaves that
+    episode without people, never fails the list. Returns copies; the
+    cached rows are shared.
+    """
+    if not config.episode_people:
+        return rows
+    out = []
+    for row in rows:
+        ep = row.get('ep') or {}
+        if row.get('id') is not None and '_embedded' not in ep:
+            full = tvmaze.episode(row['id'])
+            embedded = (full or {}).get('_embedded') or {}
+            if embedded:
+                row = dict(row, ep=dict(ep, _embedded={
+                    'guestcast': embedded.get('guestcast') or [],
+                    'guestcrew': embedded.get('guestcrew') or []}))
+        out.append(row)
+    return out
 
 
 def show_id_of_episode(ep):
@@ -498,18 +551,30 @@ def wants_children():
     return truthy(request.args.get('includeChildren'))
 
 
-def season_posters(show_id, order):
-    """season number -> poster URL. TVmaze's season art belongs to aired
-    order, so an alternate order gets none rather than mismatched ones."""
+def season_rows(show_id, order):
+    """season number -> TVmaze's season record. TVmaze's seasons belong to
+    aired order, so an alternate order gets none rather than another
+    season's poster, name or summary."""
     if order != AIRED:
         return {}
     out = {}
     for row in tvmaze.seasons(show_id) or []:
         if not isinstance(row, dict) or row.get('number') is None:
             continue
+        try:
+            out[int(row['number'])] = row
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def season_posters(show_id, order):
+    """season number -> poster URL, for the order being served."""
+    out = {}
+    for number, row in season_rows(show_id, order).items():
         url = mapping.image_url(row.get('image'))
         if url:
-            out[int(row['number'])] = url
+            out[number] = url
     return out
 
 
@@ -589,8 +654,7 @@ def make_tv_provider(name, identifier, title):
         if not show:
             return None
         cast = tvmaze.cast(show_id) if config.include_cast else []
-        crew = tvmaze.crew(show_id) if (config.include_cast and
-                                        config.include_crew) else []
+        crew = tvmaze.crew(show_id) if config.include_crew else []
         types = season_type_block(show_id) if with_orders else None
         return show_to_item(show, identifier, cast, crew,
                             tvmaze.images(show_id), types), show
@@ -762,7 +826,7 @@ def make_tv_provider(name, identifier, title):
             return unavailable()
         mine = in_season(rows, season_no)
         item = make_season(show, season_no, identifier, len(mine), show_id,
-                           season_posters(show_id, order).get(season_no),
+                           season_rows(show_id, order).get(season_no),
                            order)
         item['score'] = 100
         # Plex sends includeChildren=1 on the season match and binds files
@@ -771,7 +835,7 @@ def make_tv_provider(name, identifier, title):
             name_ = mapping.text_of(show.get('name'))
             item['Children'] = children_block(
                 [episode_to_item(r, identifier, order, show_id, name_)
-                 for r in mine])
+                 for r in with_people(mine)])
         return box([item])
 
     def match_episode(hints):
@@ -814,9 +878,9 @@ def make_tv_provider(name, identifier, title):
 
     def season_items(show, show_id, rows, order):
         counts = seasons_from(rows)
-        posters = season_posters(show_id, order)
+        infos = season_rows(show_id, order)
         return [make_season(show, no, identifier, counts[no], show_id,
-                            posters.get(no), order)
+                            infos.get(no), order)
                 for no in sorted(counts)]
 
     @bp.route('/library/metadata/<rating_key>', methods=['GET'])
@@ -853,13 +917,13 @@ def make_tv_provider(name, identifier, title):
             if not mine:
                 return not_found()
             item = make_season(show, season_no, identifier, len(mine), ident,
-                               season_posters(ident, korder).get(season_no),
+                               season_rows(ident, korder).get(season_no),
                                korder)
             if wants_children():
                 name_ = mapping.text_of(show.get('name'))
                 item['Children'] = children_block(
                     [episode_to_item(r, identifier, korder, ident, name_)
-                     for r in mine])
+                     for r in with_people(mine)])
             return box([item])
 
         # episode
@@ -877,9 +941,14 @@ def make_tv_provider(name, identifier, title):
         for row in rows:
             if row['id'] == ident:
                 # Use the fuller single-episode record, keep the order's
-                # season and number.
-                row = dict(row, ep=dict(row['ep'], **{
-                    k: v for k, v in ep.items() if k != '_embedded'}))
+                # season and number. Of its embeds, keep the guests; the
+                # show isn't needed past this point.
+                embedded = ep.get('_embedded') or {}
+                full = {k: v for k, v in ep.items() if k != '_embedded'}
+                full['_embedded'] = {
+                    'guestcast': embedded.get('guestcast') or [],
+                    'guestcrew': embedded.get('guestcrew') or []}
+                row = dict(row, ep=dict(row['ep'], **full))
                 return box([episode_to_item(row, identifier, korder,
                                             show_id, name_)])
         return not_found()
@@ -917,7 +986,7 @@ def make_tv_provider(name, identifier, title):
                 return not_found()
             name_ = mapping.text_of(show.get('name'))
             page = [episode_to_item(r, identifier, korder, ident, name_)
-                    for r in mine[start:start + size]]
+                    for r in with_people(mine[start:start + size])]
             return box(page, offset=start, total=len(mine))
 
         return box([], total=0)
@@ -943,7 +1012,7 @@ def make_tv_provider(name, identifier, title):
                                            r['number']))
         name_ = mapping.text_of(show.get('name'))
         page = [episode_to_item(r, identifier, order, ident, name_)
-                for r in rows[start:start + size]]
+                for r in with_people(rows[start:start + size])]
         return box(page, offset=start, total=len(rows))
 
     @bp.route('/library/metadata/<rating_key>/extras', methods=['GET'])

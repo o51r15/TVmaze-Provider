@@ -61,18 +61,48 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+  # The Windows exe, built by windows\build.bat (which runs the tests on
+  # Windows first). Kept as a build artifact on every run; a v* tag also
+  # attaches it to the release.
+  windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Build tvmaze-provider.exe
+        shell: cmd
+        run: windows\build.bat
+      - name: Name it for this build
+        shell: pwsh
+        run: |
+          $v = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME.TrimStart('v') } else { 'dev' }
+          Copy-Item windows/dist/tvmaze-provider.exe "tvmaze-provider-$v-windows.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tvmaze-provider-windows
+          path: tvmaze-provider-*-windows.exe
+          if-no-files-found: error
+
   # A v* tag also publishes a GitHub Release. The notes come from
   # .github/release-notes/<tag>.md, with GitHub's generated list of changes
   # after them. Write that file before pushing the tag.
   release:
-    needs: image
+    needs: [image, windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          name: tvmaze-provider-windows
       - uses: softprops/action-gh-release@v3
         with:
           body_path: .github/release-notes/${{ github.ref_name }}.md
           generate_release_notes: true
+          files: tvmaze-provider-*-windows.exe
+          fail_on_unmatched_files: true
