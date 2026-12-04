@@ -14,7 +14,7 @@ import logging
 from flask import Flask, jsonify, request
 
 from .config import config
-from . import series, tvmaze
+from . import fanart, series, tvmaze
 
 log = logging.getLogger(__name__)
 
@@ -42,6 +42,7 @@ def create_app():
             'specials': {'include': config.include_specials,
                          'insignificant': config.insignificant_specials},
             'cache': tvmaze.cache_stats(),
+            'fanart': fanart.stats(),
             'selftest': '%s/selftest?q=<show>' % PATH,
             'orders': '/orders?show=<tvmaze show id>',
             'attribution': 'Data from TVmaze (https://www.tvmaze.com), '

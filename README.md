@@ -45,7 +45,7 @@ TVmaze has no absolute order. If you need absolute numbering for anime, this isn
 - Matches by TVmaze, TheTVDB or IMDb id as well as by title. `{tvmaze-180}`, `{tvdb-78874}` or `{imdb-tt0303461}` in a folder name pins a show, and the `tvdb://`, `imdb://` and HAMA guids left by other agents are used too, so a library moving over keeps its matches. When a season comes in with no id the provider can read, such as Plex's own `plex://` ids, its show is found by title or folder name instead
 - An episode order set by another provider carries over: aired stays aired, and a TheTVDB DVD order picks the show's TVmaze DVD release list if it has one
 - Specials in season 0, in air-date order. Recaps and previews, which TVmaze marks as insignificant, are left out unless you ask for them
-- Posters and backgrounds only. TVmaze has nothing that works as Plex's Logo or Square Art (its title images are flat JPGs, not transparent logos), so a fanart.tv provider under this one in the agent is the place for those. Banners aren't sent, since Plex drops them
+- Optional fanart.tv artwork. With a free fanart.tv API key, fanart.tv's posters, backgrounds, logos and square art are added to TVmaze's, and Plex lists them under the show's **Edit → Poster / Background / Logo / Square Art**. TVmaze's own poster stays the default. Without a key you get TVmaze's posters and backgrounds only; TVmaze has nothing usable as a logo or square art. Banners aren't sent, since Plex drops them
 - Requests paced to stay under TVmaze's rate limit, and a 429 waited out rather than passed on to Plex
 - Caching in tiers: an hour for most things, a day for episode lists
 - When TVmaze is down, Plex gets a 503 rather than an empty answer. Plex trusts an empty answer and quietly switches the library back to its built-in agent
@@ -114,6 +114,8 @@ Specials work the same way. TVmaze doesn't number them, so the provider numbers 
 
 A refresh doesn't re-match. Items that failed to match stay unmatched until a new scan or a manual Fix Match, so Fix Match one show to check things before doing a whole library. Plex also stores each show's list of orders and its artwork, so changes to either only show up after a Refresh Metadata on that show.
 
+For fanart.tv artwork, set `FANART_API_KEY` here rather than adding a separate fanart.tv provider to the agent. Plex builds the Edit → Poster, Background, Logo and Square Art lists from the primary provider only, so art from an additional provider can't be picked there.
+
 If the Episode ordering menu lists another provider's orders, that's Plex, not the provider. A combined agent takes the menu from its first provider only, so put TVmaze first. And a show that's in two libraries shares one menu between them, taken from the first copy. [Troubleshooting](https://github.com/o51r15/TVmaze-Provider/wiki/Troubleshooting#the-episode-ordering-menu-shows-another-providers-orders) has the details.
 
 If the new agent isn't in the dropdown, hard-refresh Plex Web (`Ctrl+Shift+R`). The list is cached in the browser.
@@ -125,6 +127,8 @@ Everything is an environment variable, and none of them are required.
 | Variable | Default | What it does |
 |---|---|---|
 | `TVMAZE_API_USER`, `TVMAZE_API_KEY` | | Optional, for TVmaze Premium members. Both or neither |
+| `FANART_API_KEY` | | Optional. Adds fanart.tv's posters, backgrounds, logos and square art |
+| `FANART_CLIENT_KEY` | | Optional, a fanart.tv VIP member's personal key |
 | `TVMAZE_FULL_ORDERS_ONLY` | `false` | `true` only lists an alternate order if it has every released episode |
 | `TVMAZE_INCLUDE_SPECIALS` | `true` | Put specials in season 0 |
 | `TVMAZE_INSIGNIFICANT_SPECIALS` | `false` | Include the recaps and previews TVmaze marks as insignificant |
@@ -158,7 +162,7 @@ Images are built for `linux/amd64` and `linux/arm64`, so the same tag works on a
 python3 tests/test_provider.py
 ```
 
-50 tests. TVmaze is stubbed, so they run offline. They cover the config fallbacks, every id and guid form matching understands, seasons whose show has to be found by title, HTML in summaries, the rate limiter and 429 handling, the cache, and how episode orders and specials are listed, requested and carried in keys.
+60 tests. TVmaze and fanart.tv are stubbed, so they run offline. They cover the config fallbacks, every id and guid form matching understands, seasons whose show has to be found by title, HTML in summaries, the rate limiter and 429 handling, the cache, how episode orders and specials are listed, requested and carried in keys, and how fanart.tv art is picked, ordered and kept out of the way when fanart.tv is down.
 
 ## Requirements
 
@@ -175,6 +179,7 @@ Python 3.9+ (`python:3.15-slim` in the image), Flask, gunicorn, `requests`, an i
 - [Plex metadata providers API](https://developer.plex.tv/pms/), the spec this follows
 - [Custom metadata providers announcement](https://forums.plex.tv/t/announcement-custom-metadata-providers/934384)
 - [TVmaze API](https://www.tvmaze.com/api)
+- [fanart.tv](https://fanart.tv/), for the optional artwork and an API key
 - [Issues](https://github.com/o51r15/TVmaze-Provider/issues)
 
 ## Contributing
@@ -183,4 +188,4 @@ Bug reports are the most useful thing you can send. [CONTRIBUTING.md](CONTRIBUTI
 
 ## License
 
-The code is [MIT](LICENSE). The data comes from [TVmaze](https://www.tvmaze.com/) under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/), which means crediting TVmaze and sharing anything built from the data under the same terms. This is an independent project, not affiliated with Plex or TVmaze.
+The code is [MIT](LICENSE). The data comes from [TVmaze](https://www.tvmaze.com/) under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/), which means crediting TVmaze and sharing anything built from the data under the same terms. The optional artwork comes from [fanart.tv](https://fanart.tv/) and its contributors, through fanart.tv's API with your own key. This is an independent project, not affiliated with Plex, TVmaze or fanart.tv.

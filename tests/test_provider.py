@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from tvmaze_provider import config as config_mod  # noqa: E402
 from tvmaze_provider.config import config, truthy  # noqa: E402
-from tvmaze_provider import cache_core, mapping, series, tvmaze  # noqa: E402
+from tvmaze_provider import cache_core, fanart, mapping, series, tvmaze  # noqa: E402,E501
 
 ID = 'tv.plex.agents.custom.tvmaze'
 
@@ -590,6 +590,140 @@ class ProviderTest(unittest.TestCase):
             body = self.client.get('/health').get_data(as_text=True)
         self.assertNotIn('secret-key', body)
         self.assertNotIn('someone', body)
+
+
+# ------------------------------------------------------------------ fanart.tv
+
+# fanart.tv's record for Firefly, trimmed.
+FANART = {
+    'tvposter': [{'url': 'fa-poster-de', 'lang': 'de', 'likes': '9'},
+                 {'url': 'fa-poster-en', 'lang': 'en', 'likes': '1'}],
+    'showbackground': [{'url': 'fa-bg-en', 'lang': 'en', 'likes': '5'},
+                       {'url': 'fa-bg-00', 'lang': '', 'likes': '0'}],
+    'hdtvlogo': [{'url': 'fa-logo', 'lang': 'en', 'likes': '3'}],
+    'clearlogo': [{'url': 'fa-logo-old', 'lang': 'en', 'likes': '1'}],
+    'tvsquare': [{'url': 'fa-square', 'lang': '00', 'likes': '0'}],
+    'seasonposter': [{'url': 'fa-s1', 'lang': 'en', 'season': '1'},
+                     {'url': 'fa-s2', 'lang': 'en', 'season': '2'}],
+    'tvbanner': [{'url': 'fa-banner', 'lang': 'en'}],
+}
+
+
+class FanartTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.stub = stub_client()
+        cls.stub.start()
+        from tvmaze_provider import app as app_mod
+        cls.client = app_mod.create_app().test_client()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.stub.stop()
+
+    def setUp(self):
+        fanart._cache.clear()
+        fanart._down_until[0] = 0.0
+        # Only this patch: stopall would also stop the class's TVmaze stub.
+        patcher = mock.patch.object(fanart, '_fetch', return_value=FANART)
+        self.fetch = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def art(self, key):
+        resp = self.client.get('/tvmaze/library/metadata/%s/images' % key)
+        self.assertEqual(resp.status_code, 200)
+        return [(i['type'], i['url'])
+                for i in resp.get_json()['MediaContainer']['Image']]
+
+    def test_no_key_adds_nothing_and_asks_nothing(self):
+        with setting(fanart_api_key=''):
+            self.assertEqual(self.art('show-180'), [('coverPoster', 'po')])
+        self.fetch.assert_not_called()
+
+    def test_show_art_after_tvmaze_with_logo_and_square(self):
+        with setting(fanart_api_key='k'):
+            got = self.art('show-180')
+        # TVmaze's poster stays first, so it stays the default. English
+        # before German, textless backgrounds first, both logo kinds, the
+        # square art, and no banner.
+        self.assertEqual(got, [
+            ('coverPoster', 'po'),
+            ('coverPoster', 'fa-poster-en'),
+            ('background', 'fa-bg-00'), ('background', 'fa-bg-en'),
+            ('clearLogo', 'fa-logo'), ('clearLogo', 'fa-logo-old'),
+            ('backgroundSquare', 'fa-square')])
+        self.fetch.assert_called_once_with('tv/78874')
+
+    def test_show_metadata_carries_the_art_too(self):
+        with setting(fanart_api_key='k'):
+            resp = self.client.get('/tvmaze/library/metadata/show-180')
+        show = resp.get_json()['MediaContainer']['Metadata'][0]
+        types = [i['type'] for i in show['Image']]
+        self.assertIn('clearLogo', types)
+        self.assertIn('backgroundSquare', types)
+        self.assertEqual(show['thumb'], 'po')
+
+    def test_season_art_in_aired_order_only(self):
+        with setting(fanart_api_key='k'):
+            self.assertEqual(self.art('season-180-aired-1'),
+                             [('coverPoster', 's1'),
+                              ('coverPoster', 'fa-s1')])
+            # fanart.tv numbers seasons by aired order; in another order
+            # its season 1 art could belong to a different season.
+            self.assertEqual(self.art('season-180-alt1-1'), [])
+
+    def test_fanart_down_is_fast_and_remembered(self):
+        self.fetch.return_value = None
+        with setting(fanart_api_key='k'):
+            self.assertEqual(self.art('show-180'), [('coverPoster', 'po')])
+            self.assertEqual(self.art('show-180'), [('coverPoster', 'po')])
+        self.assertEqual(self.fetch.call_count, 1)
+
+    def test_fanart_miss_is_cached(self):
+        self.fetch.return_value = {}
+        with setting(fanart_api_key='k'):
+            self.art('show-180')
+            self.art('show-180')
+        self.assertEqual(self.fetch.call_count, 1)
+
+    def test_health_never_shows_the_fanart_key(self):
+        with setting(fanart_api_key='fanart-secret',
+                     fanart_client_key='client-secret'):
+            body = self.client.get('/health').get_data(as_text=True)
+        self.assertNotIn('fanart-secret', body)
+        self.assertNotIn('client-secret', body)
+        self.assertIn('"enabled":true', body.replace(' ', ''))
+
+
+class FanartClientTest(unittest.TestCase):
+    def setUp(self):
+        self.sleep = mock.patch('time.sleep').start()
+        self.addCleanup(mock.patch.stopall)
+
+    def session(self, *responses):
+        sess = mock.Mock()
+        sess.get.side_effect = list(responses)
+        mock.patch.object(fanart, '_session', sess).start()
+        return sess
+
+    def test_one_retry_at_most(self):
+        sess = self.session(*[FakeResp(503)] * 5)
+        with setting(fanart_api_key='k'):
+            self.assertIsNone(fanart._fetch('tv/1'))
+        self.assertEqual(sess.get.call_count, 2)
+
+    def test_404_is_nothing_not_an_error(self):
+        self.session(FakeResp(404))
+        with setting(fanart_api_key='k'):
+            self.assertEqual(fanart._fetch('tv/1'), {})
+
+    def test_key_sent_as_header(self):
+        sess = self.session(FakeResp(200, {'name': 'x'}))
+        with setting(fanart_api_key='k', fanart_client_key='c'):
+            self.assertEqual(fanart._fetch('tv/1'), {'name': 'x'})
+        headers = sess.get.call_args[1]['headers']
+        self.assertEqual((headers['api-key'], headers['client-key']),
+                         ('k', 'c'))
 
 
 if __name__ == '__main__':

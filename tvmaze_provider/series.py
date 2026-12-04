@@ -27,7 +27,7 @@ from datetime import date
 from flask import Blueprint, jsonify, request
 
 from .config import config, truthy
-from . import mapping, tvmaze
+from . import fanart, mapping, tvmaze
 
 log = logging.getLogger(__name__)
 
@@ -354,7 +354,8 @@ def show_to_item(show, identifier, cast=None, crew=None, image_rows=None,
     if guids:
         item['Guid'] = guids
 
-    images = mapping.images_for(show, image_rows, title)
+    images = mapping.images_for(show, image_rows, title) + \
+        fanart.show_images(show, title)
     if images:
         item['Image'] = images
         for img in images:
@@ -968,11 +969,20 @@ def make_tv_provider(name, identifier, title):
             url = season_posters(ident, korder).get(season_no)
             if url:
                 art = [{'type': 'coverPoster', 'url': url, 'alt': ''}]
+            # fanart.tv numbers seasons like aired order, so its season art
+            # would land on the wrong season in an alternate order.
+            if korder == AIRED:
+                show = tvmaze.show(ident)
+                if show:
+                    art += fanart.season_images(
+                        show, season_no, mapping.text_of(show.get('name')))
         else:
             show = tvmaze.show(ident)
             if show:
+                show_name = mapping.text_of(show.get('name'))
                 art = mapping.images_for(show, tvmaze.images(ident),
-                                         mapping.text_of(show.get('name')))
+                                         show_name)
+                art += fanart.show_images(show, show_name)
         return jsonify({'MediaContainer': {
             'identifier': identifier, 'size': len(art),
             'totalSize': len(art), 'offset': 0, 'Image': art,

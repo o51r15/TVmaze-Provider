@@ -104,6 +104,21 @@ class Config(object):
                                       False)
     collections_from_genres = _bool('TVMAZE_COLLECTIONS_FROM_GENRES', False)
 
+    # --- fanart.tv ---
+    # Optional. With a key, fanart.tv's posters, backgrounds, logos and
+    # square art are added to TVmaze's, so Plex can offer them under Edit.
+    fanart_api_key = _str('FANART_API_KEY').strip().strip('"\'')
+    fanart_client_key = _str('FANART_CLIENT_KEY').strip().strip('"\'')
+    fanart_api_base = _str('FANART_API_BASE',
+                           'https://webservice.fanart.tv/v3')
+    # Plex's own language goes first; '00' is textless art.
+    fanart_languages = [p.strip().lower() for p in
+                        _str('FANART_LANGUAGES', 'en,00').split(',')
+                        if p.strip()]
+    fanart_max_per_type = _int('FANART_MAX_PER_TYPE', 20)
+    fanart_cache_ttl = _int('FANART_CACHE_TTL', 86400)
+    fanart_timeout = _int('FANART_TIMEOUT', 10)
+
     # --- service ---
     log_level = _str('TVMAZE_LOG_LEVEL', 'INFO')
 
