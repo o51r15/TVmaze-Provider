@@ -76,7 +76,7 @@ To update: `docker compose pull && docker compose up -d`
 ```yaml
 services:
   tvmaze-provider:
-    image: ghcr.io/o51r15/tvmaze-provider:latest   # or pin a version, e.g. :1.0.2
+    image: ghcr.io/o51r15/tvmaze-provider:latest   # or pin a version, e.g. :1.1.0
     container_name: tvmaze-provider
     restart: unless-stopped
     ports:
@@ -152,9 +152,9 @@ More on the **[Endpoints](https://github.com/o51r15/TVmaze-Provider/wiki/Endpoin
 |---|---|---|
 | `ghcr.io/o51r15/tvmaze-provider:dev` | On every push to `main` | Yes, follows the latest commit |
 | `ghcr.io/o51r15/tvmaze-provider:latest` | On tagged releases | Yes, follows the newest release |
-| `ghcr.io/o51r15/tvmaze-provider:1.0.2` | For that release | No. Pin to this |
+| `ghcr.io/o51r15/tvmaze-provider:1.1.0` | For that release | No. Pin to this |
 
-Images are built for `linux/amd64` and `linux/arm64`, so the same tag works on a Raspberry Pi, an Apple silicon Mac or an ARM NAS. Image tags have no `v` in front, even though git tags do: `git tag v1.0.2` builds `:1.0.2`. `:dev` is where changes land first and can break.
+Images are built for `linux/amd64` and `linux/arm64`, so the same tag works on a Raspberry Pi, an Apple silicon Mac or an ARM NAS. Image tags have no `v` in front, even though git tags do: `git tag v1.1.0` builds `:1.1.0`. `:dev` is where changes land first and can break.
 
 ## Tests
 
