@@ -155,7 +155,7 @@ Images are built for `linux/amd64` and `linux/arm64`, so the same tag works on a
 python3 tests/test_provider.py
 ```
 
-49 tests. TVmaze is stubbed, so they run offline. They cover the config fallbacks, every id and guid form matching understands, seasons whose show has to be found by title, HTML in summaries, the rate limiter and 429 handling, the cache, and how episode orders and specials are listed, requested and carried in keys.
+50 tests. TVmaze is stubbed, so they run offline. They cover the config fallbacks, every id and guid form matching understands, seasons whose show has to be found by title, HTML in summaries, the rate limiter and 429 handling, the cache, and how episode orders and specials are listed, requested and carried in keys.
 
 ## Requirements
 
