@@ -42,7 +42,7 @@ TVmaze has no absolute order. If you need absolute numbering for anime, this isn
 
 - Per-show episode ordering through Plex's own menu: aired, DVD release, verbatim, and country, streaming, broadcast or language premiere orders, whichever TVmaze has for the show
 - No API key. TVmaze Premium members can add theirs, but nothing needs it
-- Matches by TVmaze, TheTVDB or IMDb id as well as by title. `{tvmaze-180}`, `{tvdb-78874}` or `{imdb-tt0303461}` in a folder name pins a show, and the `tvdb://` and `imdb://` guids left by Plex's old agents are used too, so a library moving over keeps its matches
+- Matches by TVmaze, TheTVDB or IMDb id as well as by title. `{tvmaze-180}`, `{tvdb-78874}` or `{imdb-tt0303461}` in a folder name pins a show, and the `tvdb://`, `imdb://` and HAMA guids left by other agents are used too, so a library moving over keeps its matches. When a season comes in with no id the provider can read, such as Plex's own `plex://` ids, its show is found by title or folder name instead
 - An episode order set by another provider carries over: aired stays aired, and a TheTVDB DVD order picks the show's TVmaze DVD release list if it has one
 - Specials in season 0, in air-date order. Recaps and previews, which TVmaze marks as insignificant, are left out unless you ask for them
 - Requests paced to stay under TVmaze's rate limit, and a 429 waited out rather than passed on to Plex
@@ -75,7 +75,7 @@ To update: `docker compose pull && docker compose up -d`
 ```yaml
 services:
   tvmaze-provider:
-    image: ghcr.io/o51r15/tvmaze-provider:latest   # or pin a version, e.g. :1.0.0
+    image: ghcr.io/o51r15/tvmaze-provider:latest   # or pin a version, e.g. :1.0.1
     container_name: tvmaze-provider
     restart: unless-stopped
     ports:
@@ -145,9 +145,9 @@ More on the **[Endpoints](https://github.com/o51r15/TVmaze-Provider/wiki/Endpoin
 |---|---|---|
 | `ghcr.io/o51r15/tvmaze-provider:dev` | On every push to `main` | Yes, follows the latest commit |
 | `ghcr.io/o51r15/tvmaze-provider:latest` | On tagged releases | Yes, follows the newest release |
-| `ghcr.io/o51r15/tvmaze-provider:1.0.0` | For that release | No. Pin to this |
+| `ghcr.io/o51r15/tvmaze-provider:1.0.1` | For that release | No. Pin to this |
 
-Image tags have no `v` in front, even though git tags do: `git tag v1.0.0` builds `:1.0.0`. `:dev` is where changes land first and can break.
+Images are built for `linux/amd64` and `linux/arm64`, so the same tag works on a Raspberry Pi, an Apple silicon Mac or an ARM NAS. Image tags have no `v` in front, even though git tags do: `git tag v1.0.1` builds `:1.0.1`. `:dev` is where changes land first and can break.
 
 ## Tests
 
@@ -155,7 +155,7 @@ Image tags have no `v` in front, even though git tags do: `git tag v1.0.0` build
 python3 tests/test_provider.py
 ```
 
-42 tests. TVmaze is stubbed, so they run offline. They cover the config fallbacks, every id and guid form matching understands, HTML in summaries, the rate limiter and 429 handling, the cache, and how episode orders and specials are listed, requested and carried in keys.
+49 tests. TVmaze is stubbed, so they run offline. They cover the config fallbacks, every id and guid form matching understands, seasons whose show has to be found by title, HTML in summaries, the rate limiter and 429 handling, the cache, and how episode orders and specials are listed, requested and carried in keys.
 
 ## Requirements
 

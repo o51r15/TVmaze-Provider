@@ -41,6 +41,10 @@ TVDB_GUID_RE = re.compile(
     # The TheTVDB provider's own guids, for a library switching over.
     r'|tv\.plex\.agents\.custom\.tvdb://(?:show|season)/'
     r'(?:show|season)-(\d+))', re.I)
+# HAMA (the anime agent) writes tvdb-, and tvdb2- to tvdb4- for its
+# alternate numbering modes; the series id is the same in all of them.
+HAMA_GUID_RE = re.compile(
+    r'^com\.plexapp\.agents\.hama://tvdb[2-4]?-(\d+)', re.I)
 IMDB_GUID_RE = re.compile(
     r'^(?:imdb|com\.plexapp\.agents\.imdb)://(tt\d+)', re.I)
 TVMAZE_GUID_RE = re.compile(r'^tvmaze://(\d+)', re.I)
@@ -167,10 +171,20 @@ def external_ids(hints, identifier=None):
     for value in _guid_values(hints):
         for kind, pattern in (('tvmaze', TVMAZE_GUID_RE),
                               ('thetvdb', TVDB_GUID_RE),
+                              ('thetvdb', HAMA_GUID_RE),
                               ('imdb', IMDB_GUID_RE)):
             found = pattern.match(value)
             if found:
                 add(kind, next(g for g in found.groups() if g))
+        # A bare tvdb-78874 with no scheme, the form Plex writes into the
+        # Fix Match field.
+        if '://' not in value:
+            for kind, pattern in (('tvmaze', TVMAZE_HINT_RE),
+                                  ('thetvdb', TVDB_HINT_RE),
+                                  ('imdb', IMDB_HINT_RE)):
+                found = pattern.search(value)
+                if found:
+                    add(kind, found.group(1))
     return out
 
 
@@ -184,7 +198,14 @@ def clean_title(text):
     for pattern in ALL_HINT_RES:
         text = pattern.sub(' ', text)
     text = re.sub(r'\((19\d{2}|20\d{2})\)', ' ', text)
-    text = re.sub(r'[._]+', ' ', text)
+    # Dots are word separators only in a name with no spaces
+    # (Firefly.2002.S01E01). In a real title they're part of it:
+    # "Marvel's Agents of S.H.I.E.L.D." searched as "S H I E L D" finds
+    # nothing on TVmaze.
+    if ' ' in text.strip():
+        text = re.sub(r'_+', ' ', text)
+    else:
+        text = re.sub(r'[._]+', ' ', text)
     text = re.sub(r'\bS\d{1,2}\s*E\d{1,3}\b', ' ', text, flags=re.I)
     text = re.sub(r'\bseason\s*\d{1,2}\b', ' ', text, flags=re.I)
     return re.sub(r'\s{2,}', ' ', text).strip(' -')

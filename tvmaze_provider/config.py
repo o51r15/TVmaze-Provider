@@ -75,7 +75,7 @@ class Config(object):
     # --- provider identity ---
     identifier = _str('TVMAZE_IDENTIFIER', 'tv.plex.agents.custom.tvmaze')
     title = _str('TVMAZE_TITLE', 'TVmaze')
-    version = _str('TVMAZE_VERSION', '1.0.0')
+    version = _str('TVMAZE_VERSION', '1.0.1')
 
     # --- ordering ---
     # Only list an alternate order when it contains every released regular
