@@ -27,7 +27,7 @@ from datetime import date
 from flask import Blueprint, jsonify, request
 
 from .config import config, truthy
-from . import fanart, mapping, tvmaze
+from . import fanart, mapping, matching, tvmaze
 
 log = logging.getLogger(__name__)
 
@@ -404,10 +404,21 @@ def make_season(show, season_no, identifier, episode_count=None,
     }
     if episode_count is not None:
         item['leafCount'] = episode_count
+    # Seasons used to get a bare `thumb` and no Image array, and Plex left
+    # every season on its show's poster, listing the season's own only under
+    # Edit (TheTVDB-Provider 1.3.1). Shows and episodes, which send an
+    # Image array, had theirs applied.
+    #
+    # Posters only. fanart.tv's season "background" is its seasonthumb, a
+    # 500x281 thumbnail; as the first background here Plex would make it
+    # the season's backdrop in place of the show's. It's only on /images,
+    # where it's offered rather than applied.
+    posters = [img for img in season_images(show, season_no, order, info)
+               if img['type'] == 'coverPoster']
+    if posters:
+        item['Image'] = posters
+        item['thumb'] = posters[0]['url']
     if isinstance(info, dict):
-        poster = mapping.image_url(info.get('image'))
-        if poster:
-            item['thumb'] = poster
         # TVmaze names a season only when it has a name of its own
         # ("Book One: Water"); otherwise it stays "Season N".
         name = mapping.text_of(info.get('name')).strip()
@@ -421,6 +432,23 @@ def make_season(show, season_no, identifier, episode_count=None,
             item['originallyAvailableAt'] = premiered
             item['year'] = int(premiered[:4])
     return item
+
+
+def season_images(show, season_no, order, info=None):
+    """A season's art: TVmaze's poster for it, then fanart.tv's season
+    art. Both number seasons the way aired order does, so another order
+    gets neither rather than a different season's. /images sends all of
+    it; the season itself carries the posters."""
+    if (order or AIRED) != AIRED:
+        return []
+    art = []
+    url = mapping.image_url((info or {}).get('image')) \
+        if isinstance(info, dict) else None
+    if url:
+        art.append({'type': 'coverPoster', 'url': url, 'alt': ''})
+    art += fanart.season_images(show, season_no,
+                                mapping.text_of((show or {}).get('name')))
+    return art
 
 
 def episode_to_item(row, identifier, order, show_id, show_name=''):
@@ -568,16 +596,6 @@ def season_rows(show_id, order):
     return out
 
 
-def season_posters(show_id, order):
-    """season number -> poster URL, for the order being served."""
-    out = {}
-    for number, row in season_rows(show_id, order).items():
-        url = mapping.image_url(row.get('image'))
-        if url:
-            out[number] = url
-    return out
-
-
 # --------------------------------------------------------------- the provider
 
 # Where a season match carries the title of its show.
@@ -598,9 +616,19 @@ def show_folder(path):
     return parts[-2] if len(parts) >= 2 else ''
 
 
-def _comparable(text):
-    """A title reduced to letters and digits, for 'is this the same name'."""
-    return re.sub(r'[^0-9a-z]', '', mapping.text_of(text).lower())
+def search_title(query):
+    """TVmaze's search, retried once without punctuation when it finds
+    nothing. TVmaze answers nothing at all for "Harry Potter - Wizards of
+    Baking", the way a folder writes "Harry Potter: Wizards of Baking"
+    (Windows allows no colon in a name), and finds it without the dash.
+    -> results, or None when TVmaze didn't answer."""
+    results = tvmaze.search(query)
+    if results == []:
+        plain = re.sub(r'\s{2,}', ' ',
+                       re.sub(r"[^\w\s']+", ' ', query)).strip()
+        if plain and plain != query:
+            results = tvmaze.search(plain)
+    return results
 
 
 def make_tv_provider(name, identifier, title):
@@ -704,7 +732,10 @@ def make_tv_provider(name, identifier, title):
         if show_id:
             loaded = load_show(show_id)
             if not loaded:
-                return box([])
+                # No such show is no match; TVmaze not answering is a 503
+                # Plex retries, not an empty answer it keeps.
+                return box([]) if tvmaze.show_missing(show_id) \
+                    else unavailable()
             item = loaded[0]
             item['score'] = 100
             return box([item])
@@ -715,16 +746,18 @@ def make_tv_provider(name, identifier, title):
         if not query:
             return box([])
 
-        results = tvmaze.search(query)
+        results = search_title(query)
         if results is None:
             # A failed search is not 'no such show'.
             return unavailable()
-        year = mapping.hint_year(hints)
-        if year:
-            # TVmaze search takes no year, so a matching premiere year is
-            # used to rank. Stable sort keeps TVmaze's order otherwise.
-            results = sorted(results, key=lambda s: mapping.text_of(
-                mapping.year_of(s)) != year)
+        # TVmaze search takes no year or country, and ranks by text alone,
+        # so a longer name or a same-named show can come first; Plex's
+        # automatic match takes the top result. Shows with the name come
+        # first, then the year, then the country in a "(US)" tag.
+        raw = mapping.text_of(mapping.hint(hints, mapping.TITLE_KEYS))
+        country = matching.strip_known(raw)[2] if raw else None
+        results = matching.rank(results, matching.name_forms(query),
+                                mapping.hint_year(hints), country)
 
         items = []
         for idx, show in enumerate(results):
@@ -764,37 +797,55 @@ def make_tv_provider(name, identifier, title):
         the whole season unmatched for good: every episode an "Episode N"
         placeholder that no refresh repairs (TheTVDB-Provider #16). So the
         show's title, or failing that its folder in the filename, is
-        searched the way a show match is. The result whose name matches
-        the title wins, else the first one, as Plex's automatic match
-        takes the top result.
+        searched the way a show match is.
+
+        Only a show with that name counts. The show's year (parentYear,
+        or one in brackets in the title or folder) and a country tag
+        ("(US)") pick between shows with the same name; see
+        matching.pick. With no such show, or a tie neither settles, this
+        is no match. A wrong guess is worse than none: an unmatched season
+        can be repaired, but a season filed under another show (a remake,
+        a reboot) puts that show's episodes on the files. Up to 1.2.0 the
+        first search result was taken when no name matched, and the year
+        Plex sends with the season was never read.
         """
         raw = mapping.text_of(mapping.hint(hints, SHOW_TITLE_KEYS))
-        if not raw and config.match_by_filename:
-            raw = show_folder(mapping.hint(hints, mapping.FILE_KEYS))
+        folder = show_folder(mapping.hint(hints, mapping.FILE_KEYS)) \
+            if config.match_by_filename else ''
+        if not raw:
+            raw = folder
         query = mapping.clean_title(raw)
-        if not query:
+        wanted = matching.name_forms(query) | matching.name_forms(raw)
+        if not query or not wanted:
             return None, False
-        results = tvmaze.search(query)
+        # The show's year: parentYear, which Plex sends with a season
+        # match, else a bracketed one in the title or folder. Not `year`:
+        # on a season that can be the season's own.
+        year = mapping.hint_year({'year': mapping.hint(
+            hints, ('parentYear', 'grandparentYear'))})
+        country = None
+        for text in (raw, folder):
+            _, tag_year, tag_country = matching.strip_known(text)
+            year = year or tag_year
+            country = country or tag_country
+        results = search_title(query)
         if results is None:
             return None, True
-        year = mapping.hint_year({'title': raw})
-        if year:
-            # TVmaze search takes no year; a matching premiere ranks first.
-            results = sorted(results, key=lambda s: mapping.text_of(
-                mapping.year_of(s)) != year)
-        wanted = _comparable(query)
-        best = None
-        for show in results:
-            found = mapping.text_of(show.get('id'))
-            if not found.isdigit():
-                continue
-            if _comparable(show.get('name')) == wanted:
-                best = found
-                break
-            best = best or found
+
+        def akas_of(show_id):
+            return tvmaze.akas(show_id) or []
+        best = matching.pick(results, wanted, year, country, akas_of)
         if best:
-            log.info('[%s] season match: show %s found by searching %r',
-                     name, best, query)
+            log.info('[%s] season match: show %s found by searching %r (%s)',
+                     name, best, query,
+                     ', '.join(x for x in (year, country) if x) or
+                     'no year')
+        else:
+            log.info('[%s] season match: no single show named %r%s among '
+                     '%d results; leaving the season unmatched rather than '
+                     'guess', name, query,
+                     ' (%s)' % ', '.join(x for x in (year, country) if x)
+                     if (year or country) else '', len(results))
         return best, False
 
     def match_season(hints):
@@ -817,7 +868,10 @@ def make_tv_provider(name, identifier, title):
 
         show = tvmaze.show(show_id)
         if not show:
-            return box([])
+            # An empty answer leaves the season as placeholders for good,
+            # so only when TVmaze said there's no such show.
+            return box([]) if tvmaze.show_missing(show_id) \
+                else unavailable()
         order = choose(show_id, hints)
         if order is None:
             return box([])
@@ -1035,16 +1089,14 @@ def make_tv_provider(name, identifier, title):
                 art = [{'type': 'snapshot', 'url': url,
                         'alt': mapping.text_of(ep.get('name'))}]
         elif kind == 'season':
-            url = season_posters(ident, korder).get(season_no)
-            if url:
-                art = [{'type': 'coverPoster', 'url': url, 'alt': ''}]
-            # fanart.tv numbers seasons like aired order, so its season art
-            # would land on the wrong season in an alternate order.
+            # That season's poster and fanart.tv's season art, aired order
+            # only: both number seasons the way aired order does.
             if korder == AIRED:
                 show = tvmaze.show(ident)
                 if show:
-                    art += fanart.season_images(
-                        show, season_no, mapping.text_of(show.get('name')))
+                    art = season_images(
+                        show, season_no, korder,
+                        season_rows(ident, korder).get(season_no))
         else:
             show = tvmaze.show(ident)
             if show:

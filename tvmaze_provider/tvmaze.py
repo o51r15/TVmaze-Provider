@@ -68,6 +68,7 @@ def cache_stats():
 
 def cache_clear():
     _cache.clear()
+    _theme_down.update(until=0.0, warned=None)
 
 
 # --------------------------------------------------------------------- pacing
@@ -235,6 +236,14 @@ def search(query):
     return out
 
 
+def akas(show_id):
+    """A show's other names ([{name, country}]), or None on failure.
+
+    Search rows carry only the main name, so a Japanese title or a
+    translation can only be checked against these."""
+    return _as_list(get_json('shows/%s/akas' % show_id))
+
+
 def lookup(thetvdb=None, imdb=None):
     """A show by its TheTVDB or IMDb id, or None."""
     if thetvdb:
@@ -248,6 +257,12 @@ def lookup(thetvdb=None, imdb=None):
 
 def show(show_id):
     return _as_dict(get_json('shows/%s' % show_id))
+
+
+def show_missing(show_id):
+    """True when TVmaze said it has no such show (a 404, remembered), as
+    against not answering. Call after show() returned None."""
+    return _cache.peek(('shows/%s' % show_id, ())) is NEGATIVE
 
 
 def cast(show_id):
@@ -296,6 +311,12 @@ def episode(episode_id):
                              ttl=config.episode_cache_ttl))
 
 
+# When Plex's theme library refuses us as a whole (as of December 2026 it
+# answers every request with a Cloudflare block page), it is left alone
+# for a while instead of being asked again for every show.
+_theme_down = {'until': 0.0, 'warned': None}
+
+
 def theme_url(tvdb_id):
     """Plex's theme song for a show, or None.
 
@@ -305,6 +326,10 @@ def theme_url(tvdb_id):
     for TVMAZE_THEME_CACHE_TTL. A timeout or server error isn't
     remembered: no theme this time, another try on the next refresh.
     This isn't a TVmaze call, so it skips the pacer.
+
+    Only an audio answer counts. A block page (HTTP 403, or a 200 that is
+    HTML) is no theme, and pauses the checks for TVMAZE_NEGATIVE_CACHE_TTL
+    so a refresh doesn't wait on one refused request per show.
     """
     if not config.theme_music or not tvdb_id:
         return None
@@ -313,16 +338,36 @@ def theme_url(tvdb_id):
     cached = _cache.get(key, config.theme_cache_ttl)
     if cached is not MISSING and cached is not NEGATIVE:
         return cached or None
+    now = time.monotonic()
+    if now < _theme_down['until']:
+        return None
     try:
         resp = _session().head(url, timeout=min(config.timeout, 10),
-                               allow_redirects=True)
+                               allow_redirects=True,
+                               headers={'Accept': 'audio/*, */*'})
         if resp.status_code == 405:
             resp = _session().get(url, timeout=min(config.timeout, 10),
-                                  headers={'Range': 'bytes=0-0'},
+                                  headers={'Range': 'bytes=0-0',
+                                           'Accept': 'audio/*, */*'},
                                   stream=True)
             resp.close()
     except requests.RequestException as exc:
         log.debug('theme check for %s failed: %s', tvdb_id, exc)
+        return None
+    kind = (resp.headers.get('Content-Type') or '').lower() \
+        if hasattr(resp, 'headers') and resp.headers else ''
+    blocked = resp.status_code in (401, 403, 429) or (
+        resp.status_code in (200, 206) and kind.startswith('text/'))
+    if blocked:
+        _theme_down['until'] = now + max(60, config.negative_cache_ttl)
+        warned = _theme_down['warned']
+        # Monotonic time starts near 0 on a fresh boot, so 'never' is None.
+        if warned is None or now - warned > 3600:
+            _theme_down['warned'] = now
+            log.warning('theme music: %s refused the request (HTTP %s, %s); '
+                        'no themes for now. TVMAZE_THEME_MUSIC=false turns '
+                        'the checks off.', config.theme_base,
+                        resp.status_code, kind or 'no content type')
         return None
     if resp.status_code in (200, 206):
         _cache.put(key, url)

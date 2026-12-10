@@ -75,7 +75,7 @@ class Config(object):
     # --- provider identity ---
     identifier = _str('TVMAZE_IDENTIFIER', 'tv.plex.agents.custom.tvmaze')
     title = _str('TVMAZE_TITLE', 'TVmaze')
-    version = _str('TVMAZE_VERSION', '1.2.0')
+    version = _str('TVMAZE_VERSION', '1.2.1')
 
     # --- ordering ---
     # Only list an alternate order when it contains every released regular
@@ -108,7 +108,10 @@ class Config(object):
     episode_people = _bool('TVMAZE_EPISODE_PEOPLE', False)
     # Theme music from Plex's own theme library, keyed by the TheTVDB id
     # TVmaze has for most shows. Each show is checked at most once a week.
-    theme_music = _bool('TVMAZE_THEME_MUSIC', True)
+    # Off by default: as of December 2026 tvthemes.plexapp.com answers
+    # every request with a Cloudflare block page (as TheTVDB-Provider
+    # 1.3.1 found), so the checks only cost time.
+    theme_music = _bool('TVMAZE_THEME_MUSIC', False)
     theme_base = _str('TVMAZE_THEME_BASE', 'https://tvthemes.plexapp.com')
     theme_cache_ttl = _int('TVMAZE_THEME_CACHE_TTL', 604800)
     max_cast = _int('TVMAZE_MAX_CAST', 40)

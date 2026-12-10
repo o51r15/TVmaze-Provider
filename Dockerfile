@@ -10,6 +10,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY tvmaze_provider/ ./tvmaze_provider/
 COPY wsgi.py .
+# The repair script, for docker exec (see the README).
+COPY tools/ ./tools/
 
 RUN useradd --create-home --uid 1000 tvmaze
 USER tvmaze

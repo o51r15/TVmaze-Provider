@@ -50,6 +50,13 @@ IMDB_GUID_RE = re.compile(
 TVMAZE_GUID_RE = re.compile(r'^tvmaze://(\d+)', re.I)
 
 YEAR_RE = re.compile(r'(?<!\d)(19\d{2}|20\d{2})(?!\d)')
+# A year in a title or folder only counts in brackets, the way Plex and
+# Sonarr write it: "Firefly (2002)". A bare number is the title itself for
+# a show called 1923 or 1883.
+BRACKET_YEAR_RE = re.compile(r'[(\[](19\d{2}|20\d{2})[)\]]')
+# "(US)", "(UK)" at the end of a title. TVmaze's names have no such tag,
+# and its search answers nothing at all for "Shameless (US)".
+COUNTRY_TAG_RE = re.compile(r'\s*[(\[][A-Z]{2,3}[)\]]\s*$')
 RATING_KEY_SAFE_RE = re.compile(r'[^a-zA-Z0-9_-]')
 TAG_RE = re.compile(r'<[^>]+>')
 
@@ -197,7 +204,10 @@ def clean_title(text):
                   flags=re.I)
     for pattern in ALL_HINT_RES:
         text = pattern.sub(' ', text)
-    text = re.sub(r'\((19\d{2}|20\d{2})\)', ' ', text)
+    text = re.sub(r'[(\[](19\d{2}|20\d{2})[)\]]', ' ', text)
+    text = text.strip()
+    while COUNTRY_TAG_RE.search(text) and COUNTRY_TAG_RE.sub('', text):
+        text = COUNTRY_TAG_RE.sub('', text).rstrip()
     # Dots are word separators only in a name with no spaces
     # (Firefly.2002.S01E01). In a real title they're part of it:
     # "Marvel's Agents of S.H.I.E.L.D." searched as "S H I E L D" finds
@@ -212,6 +222,12 @@ def clean_title(text):
 
 
 def hint_year(hints):
+    """The year Plex sent, else one written into the title or filename.
+
+    In a title a year only counts in brackets ("Firefly (2002)"): "1923"
+    is a show, not a year. A filename with no spaces is a release name
+    (Firefly.2002.S01E01.mkv), where the year stands bare.
+    """
     for key in YEAR_KEYS:
         found = YEAR_RE.search(text_of(hints.get(key)
                                        if hasattr(hints, 'get') else ''))
@@ -222,9 +238,15 @@ def hint_year(hints):
         raw = text_of(hint(hints, keys))
         for pattern in ALL_HINT_RES:
             raw = pattern.sub(' ', raw)
-        found = YEAR_RE.search(raw)
+        found = BRACKET_YEAR_RE.search(raw)
         if found:
             return found.group(1)
+        if keys is FILE_KEYS:
+            name = re.split(r'[\\/]', raw.strip())[-1]
+            found = YEAR_RE.search(name)
+            if found and ' ' not in name.strip() and \
+                    name.strip().find(found.group(1)) > 0:
+                return found.group(1)
     return None
 
 

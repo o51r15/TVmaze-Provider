@@ -23,7 +23,7 @@ Plex's built-in TV agents use TMDB, and from 3 December 2026 TheTVDB is gone fro
 
 ## What it does
 
-Plex sends a match request with whatever it knows about a show: title, year, filename, sometimes an id. The provider finds the show on TVmaze and returns the show, its seasons and episodes, with titles, summaries, air dates, runtimes, cast and crew, genres, network and country, theme music, posters, backgrounds and episode stills.
+Plex sends a match request with whatever it knows about a show: title, year, filename, sometimes an id. The provider finds the show on TVmaze and returns the show, its seasons and episodes, with titles, summaries, air dates, runtimes, cast and crew, genres, network and country, posters, backgrounds, season posters and episode stills.
 
 Each show also tells Plex which episode orders it has. That's aired order, plus any alternate list TVmaze has for the show, such as a DVD release order. Plex lists them under the show's **Edit → Advanced → Episode ordering**, and you pick one per show.
 
@@ -42,12 +42,12 @@ TVmaze has no absolute order. If you need absolute numbering for anime, this isn
 
 - Per-show episode ordering through Plex's own menu: aired, DVD release, verbatim, and country, streaming, broadcast or language premiere orders, whichever TVmaze has for the show
 - No API key. TVmaze Premium members can add theirs, but nothing needs it
-- Matches by TVmaze, TheTVDB or IMDb id as well as by title. `{tvmaze-180}`, `{tvdb-78874}` or `{imdb-tt0303461}` in a folder name pins a show, and the `tvdb://`, `imdb://` and HAMA guids left by other agents are used too, so a library moving over keeps its matches. When a season comes in with no id the provider can read, such as Plex's own `plex://` ids, its show is found by title or folder name instead
+- Matches by TVmaze, TheTVDB or IMDb id as well as by title. `{tvmaze-180}`, `{tvdb-78874}` or `{imdb-tt0303461}` in a folder name pins a show, and the `tvdb://`, `imdb://` and HAMA guids left by other agents are used too, so a library moving over keeps its matches. When a season comes in with no id the provider can read, such as Plex's own `plex://` ids, its show is found by title or folder name instead, and only a show with that name counts: the year Plex sends, or one in brackets, picks between same-named shows, and a `(US)` or `(UK)` tag picks the country. If that still leaves a tie the season stays unmatched rather than going to the wrong show
 - An episode order set by another provider carries over: aired stays aired, and a TheTVDB DVD order picks the show's TVmaze DVD release list if it has one
 - Specials in season 0, in air-date order. Recaps and previews, which TVmaze marks as insignificant, are left out unless you ask for them
-- Theme music from Plex's own theme library, for any show TVmaze has a TheTVDB id for
+- Theme music from Plex's own theme library, for any show TVmaze has a TheTVDB id for. Off by default since 1.2.1, because the theme library currently refuses outside requests (see `TVMAZE_THEME_MUSIC`)
 - Cast, plus crew under their own headings: creators and writers under Writer, directors under Director, executive producers and producers under Producer. The network and its country fill Plex's Network and Country
-- Season summaries and premiere dates, and a season's own name where it has one ("Book One: Water")
+- Season posters, summaries and premiere dates, and a season's own name where it has one ("Book One: Water"). With a fanart.tv key, fanart.tv's season posters are added after TVmaze's
 - Each episode's guest stars, writers and directors. Always on a single-episode refresh; for whole shows, turn on `TVMAZE_EPISODE_PEOPLE` (it costs one TVmaze call per episode)
 - Optional fanart.tv artwork. With a free fanart.tv API key, fanart.tv's posters, backgrounds, logos and square art are added to TVmaze's, and Plex lists them under the show's **Edit → Poster / Background / Logo / Square Art**. TVmaze's own poster stays the default. Without a key you get TVmaze's posters and backgrounds only; TVmaze has nothing usable as a logo or square art. Banners aren't sent, since Plex drops them
 - Requests paced to stay under TVmaze's rate limit, and a 429 waited out rather than passed on to Plex
@@ -80,7 +80,7 @@ To update: `docker compose pull && docker compose up -d`
 ```yaml
 services:
   tvmaze-provider:
-    image: ghcr.io/o51r15/tvmaze-provider:latest   # or pin a version, e.g. :1.2.0
+    image: ghcr.io/o51r15/tvmaze-provider:latest   # or pin a version, e.g. :1.2.1
     container_name: tvmaze-provider
     restart: unless-stopped
     ports:
@@ -128,6 +128,36 @@ If the Episode ordering menu lists another provider's orders, that's Plex, not t
 
 If the new agent isn't in the dropdown, hard-refresh Plex Web (`Ctrl+Shift+R`). The list is cached in the browser.
 
+## Recovering unmatched seasons
+
+Before 1.0.1, a season could fail to match, and Plex then keeps its episodes as "Episode 1", "Episode 2" with no metadata. From 1.0.1 to 1.2.0 such a season could instead go to a different show with the same name, such as a remake. Updating the provider doesn't repair either, because a refresh never re-matches.
+
+For a season on the wrong show, use **Fix Match** on the show in Plex and pick the right one. The provider log names every season it matched by title (`season match: show … found by searching`), which helps find them.
+
+For placeholders, `tools/rematch_unmatched.py` finds every show on the provider's agent with unmatched seasons or episodes and matches it again to the TVmaze show it already has, which brings its seasons and episodes back.
+
+1. Update to 1.2.1.
+2. **Restart Plex Media Server.** A season that failed this way can leave a stuck "Updating Metadata" task, and while it's stuck Plex won't answer a re-match.
+3. Run the script without `--apply` to see what it would change, then with `--apply` to change it.
+
+It needs your [Plex token](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/), read from the `PLEX_TOKEN` variable so it stays out of your shell history. The script never prints it.
+
+With Docker, the script is in the image:
+
+```bash
+read -rs PLEX_TOKEN && export PLEX_TOKEN
+docker exec -e PLEX_TOKEN tvmaze-provider python tools/rematch_unmatched.py --plex http://<plex-ip>:32400
+docker exec -e PLEX_TOKEN tvmaze-provider python tools/rematch_unmatched.py --plex http://<plex-ip>:32400 --apply
+```
+
+Anywhere else, download [`tools/rematch_unmatched.py`](tools/rematch_unmatched.py) and run it with Python 3.9 or newer; it uses nothing outside the standard library. On Windows, in the folder you saved it to: in PowerShell `$env:PLEX_TOKEN = "<token>"`, in cmd `set PLEX_TOKEN=<token>`, then `python rematch_unmatched.py --plex http://<plex-ip>:32400`.
+
+It only checks TV libraries on the provider's agent, and prints a `<library>: checking N shows` line for each. If none is on the agent, it lists your libraries and their agents instead. It also lists shows it can't re-match, with nothing matched at all or with seasons from different TVmaze shows; those need Fix Match.
+
+A show still on Plex's own `plex://` id is only re-matched when the TVmaze show its seasons are on has the show's title and a year within one of the show's. The script asks the provider for that, at `http://127.0.0.1:8082/tvmaze` by default, which inside the container is the provider itself. Run it outside the container (or next to the Windows exe on another port) and pass `--provider http://<provider-ip>:8082/tvmaze`, or set `TVMAZE_PROVIDER_URL`. If the provider can't be reached, or the show doesn't look right, it's listed for Fix Match and left alone.
+
+`--library "TV Shows"` limits it to one library, and `--agent` is for a provider whose `TVMAZE_IDENTIFIER` you changed.
+
 ## Configuration
 
 Everything is an environment variable, and none of them are required.
@@ -142,7 +172,7 @@ Everything is an environment variable, and none of them are required.
 | `TVMAZE_INSIGNIFICANT_SPECIALS` | `false` | Include the recaps and previews TVmaze marks as insignificant |
 | `TVMAZE_INCLUDE_CREW` | `true` | Creators, writers, directors and producers, each under their own heading |
 | `TVMAZE_EPISODE_PEOPLE` | `false` | Guest stars, writers and directors on every episode of a show refresh. One TVmaze call per episode |
-| `TVMAZE_THEME_MUSIC` | `true` | Theme music from Plex's theme library |
+| `TVMAZE_THEME_MUSIC` | `false` | Theme music from Plex's theme library. As of December 2026 it answers every request with a Cloudflare block page, so it's off; turn it on if that changes |
 | `TVMAZE_MATCH_BY_ID_HINT` | `true` | Use `{tvmaze-…}`, `{tvdb-…}` and `{imdb-…}` hints and other agents' guids |
 | `TVMAZE_RATE_LIMIT` | `20` | Calls allowed per `TVMAZE_RATE_WINDOW` seconds (default 10) |
 
@@ -162,9 +192,9 @@ More on the **[Endpoints](https://github.com/o51r15/TVmaze-Provider/wiki/Endpoin
 |---|---|---|
 | `ghcr.io/o51r15/tvmaze-provider:dev` | On every push to `main` | Yes, follows the latest commit |
 | `ghcr.io/o51r15/tvmaze-provider:latest` | On tagged releases | Yes, follows the newest release |
-| `ghcr.io/o51r15/tvmaze-provider:1.2.0` | For that release | No. Pin to this |
+| `ghcr.io/o51r15/tvmaze-provider:1.2.1` | For that release | No. Pin to this |
 
-Images are built for `linux/amd64` and `linux/arm64`, so the same tag works on a Raspberry Pi, an Apple silicon Mac or an ARM NAS. Image tags have no `v` in front, even though git tags do: `git tag v1.2.0` builds `:1.2.0`. `:dev` is where changes land first and can break.
+Images are built for `linux/amd64` and `linux/arm64`, so the same tag works on a Raspberry Pi, an Apple silicon Mac or an ARM NAS. Image tags have no `v` in front, even though git tags do: `git tag v1.2.1` builds `:1.2.1`. `:dev` is where changes land first and can break.
 
 ## Tests
 
@@ -172,7 +202,7 @@ Images are built for `linux/amd64` and `linux/arm64`, so the same tag works on a
 python3 tests/test_provider.py
 ```
 
-73 tests. TVmaze, fanart.tv and Plex's theme library are stubbed, so they run offline. They cover the config fallbacks, every id and guid form matching understands, seasons whose show has to be found by title, HTML in summaries, the rate limiter and 429 handling, the cache, how episode orders and specials are listed, requested and carried in keys, how cast and crew are split by job, season details, episode guests, theme lookups, and how fanart.tv art is picked, ordered and kept out of the way when fanart.tv is down.
+127 tests. TVmaze, fanart.tv and Plex's theme library are stubbed, so they run offline. They cover the config fallbacks, every id and guid form matching understands, seasons whose show has to be found by title (same-named shows, years, country tags, accents and non-Latin titles, using TVmaze's real answers), how show matches are ranked, HTML in summaries, the rate limiter and 429 handling, the cache, how episode orders and specials are listed, requested and carried in keys, how cast and crew are split by job, season details and posters, episode guests, theme lookups and block pages, how fanart.tv art is picked, ordered and kept out of the way when fanart.tv is down, and the repair script.
 
 ## Requirements
 

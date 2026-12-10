@@ -56,6 +56,13 @@ class Cache(object):
             self.hits += 1
             return value
 
+    def peek(self, key):
+        """-> the stored value, NEGATIVE or MISSING, ignoring age and
+        counters. For asking why a call just returned nothing."""
+        with self._lock:
+            entry = self._data.get(key)
+            return MISSING if entry is None else entry[1]
+
     def put(self, key, value):
         with self._lock:
             if key not in self._data and len(self._data) >= self.max_entries:
