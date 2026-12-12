@@ -1,25 +1,16 @@
-<div align="center">
-
 # tvmaze-provider
 
-**A Plex metadata provider for TVmaze, including its DVD release and other alternate episode orders.**
+A Plex metadata provider for TVmaze, including its DVD release and other alternate episode orders.
 
 A custom metadata provider for Plex Media Server 1.43.0 and later. It serves TVmaze's show, season and episode data to Plex. No API key needed.
 
-[![GitHub last commit](https://img.shields.io/github/last-commit/o51r15/TVmaze-Provider)](https://github.com/o51r15/TVmaze-Provider)
 [![Build](https://img.shields.io/github/actions/workflow/status/o51r15/TVmaze-Provider/build.yml?label=build)](https://github.com/o51r15/TVmaze-Provider/actions)
 [![GHCR](https://img.shields.io/badge/ghcr.io-tvmaze--provider-blue?logo=docker&logoColor=white)](https://github.com/o51r15/TVmaze-Provider/pkgs/container/tvmaze-provider)
-[![Plex](https://img.shields.io/badge/plex-1.43%2B-e5a00d.svg)](https://www.plex.tv/)
-[![Python](https://img.shields.io/badge/python-3.9%2B-3776ab.svg?logo=python&logoColor=white)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-
-</div>
-
----
 
 ## Why
 
-Plex's built-in TV agents use TMDB, and from 3 December 2026 TheTVDB is gone from Plex as well. TVmaze is a third source with an open API, community-edited data, and its own alternate episode lists. It's a good fit for shows TMDB has wrong, for streaming shows TVmaze tracks closely, and for anyone who wants a TV source that doesn't need a key or a subscription.
+Plex's built-in TV agents use TMDB, and since 3 December 2026 TheTVDB is gone from Plex as well. TVmaze is a third source with an open API, community-edited data, and its own alternate episode lists. It's a good fit for shows TMDB has wrong, for streaming shows TVmaze tracks closely, and for anyone who wants a TV source that doesn't need a key or a subscription.
 
 ## What it does
 
@@ -42,7 +33,7 @@ TVmaze has no absolute order. If you need absolute numbering for anime, this isn
 
 - Per-show episode ordering through Plex's own menu: aired, DVD release, verbatim, and country, streaming, broadcast or language premiere orders, whichever TVmaze has for the show
 - No API key. TVmaze Premium members can add theirs, but nothing needs it
-- Matches by TVmaze, TheTVDB or IMDb id as well as by title. `{tvmaze-180}`, `{tvdb-78874}` or `{imdb-tt0303461}` in a folder name pins a show, and the `tvdb://`, `imdb://` and HAMA guids left by other agents are used too, so a library moving over keeps its matches. When a season comes in with no id the provider can read, such as Plex's own `plex://` ids, its show is found by title or folder name instead, and only a show with that name counts: the year Plex sends, or one in brackets, picks between same-named shows, and a `(US)` or `(UK)` tag picks the country. If that still leaves a tie the season stays unmatched rather than going to the wrong show
+- Matches by TVmaze, TheTVDB or IMDb id as well as by title. `{tvmaze-180}`, `{tvdb-78874}` or `{imdb-tt0303461}` in a folder name pins a show, and the `tvdb://`, `imdb://` and HAMA guids other agents leave behind carry over, so a library moving from another agent keeps its matches. A season that can only be matched by a title several shows share is left unmatched rather than guessed ([Wrong show matched](https://github.com/o51r15/TVmaze-Provider/wiki/Troubleshooting#wrong-show-matched))
 - An episode order set by another provider carries over: aired stays aired, and a TheTVDB DVD order picks the show's TVmaze DVD release list if it has one
 - Specials in season 0, in air-date order. Recaps and previews, which TVmaze marks as insignificant, are left out unless you ask for them
 - Theme music from Plex's own theme library, for any show TVmaze has a TheTVDB id for. Off by default since 1.2.1, because the theme library currently refuses outside requests (see `TVMAZE_THEME_MUSIC`)
@@ -150,13 +141,7 @@ docker exec -e PLEX_TOKEN tvmaze-provider python tools/rematch_unmatched.py --pl
 docker exec -e PLEX_TOKEN tvmaze-provider python tools/rematch_unmatched.py --plex http://<plex-ip>:32400 --apply
 ```
 
-Anywhere else, download [`tools/rematch_unmatched.py`](tools/rematch_unmatched.py) and run it with Python 3.9 or newer; it uses nothing outside the standard library. On Windows, in the folder you saved it to: in PowerShell `$env:PLEX_TOKEN = "<token>"`, in cmd `set PLEX_TOKEN=<token>`, then `python rematch_unmatched.py --plex http://<plex-ip>:32400`.
-
-It only checks TV libraries on the provider's agent, and prints a `<library>: checking N shows` line for each. If none is on the agent, it lists your libraries and their agents instead. It also lists shows it can't re-match, with nothing matched at all or with seasons from different TVmaze shows; those need Fix Match.
-
-A show still on Plex's own `plex://` id is only re-matched when the TVmaze show its seasons are on has the show's title and a year within one of the show's. The script asks the provider for that, at `http://127.0.0.1:8082/tvmaze` by default, which inside the container is the provider itself. Run it outside the container (or next to the Windows exe on another port) and pass `--provider http://<provider-ip>:8082/tvmaze`, or set `TVMAZE_PROVIDER_URL`. If the provider can't be reached, or the show doesn't look right, it's listed for Fix Match and left alone.
-
-`--library "TV Shows"` limits it to one library, and `--agent` is for a provider whose `TVMAZE_IDENTIFIER` you changed.
+Outside Docker, run [`tools/rematch_unmatched.py`](tools/rematch_unmatched.py) with Python 3.9 or newer and pass `--provider http://<provider-ip>:8082/tvmaze`. [Troubleshooting](https://github.com/o51r15/TVmaze-Provider/wiki/Troubleshooting#episodes-are-missing-or-files-sit-unmatched) covers Windows, the other options, and which shows the script leaves for Fix Match.
 
 ## Configuration
 
@@ -202,7 +187,17 @@ Images are built for `linux/amd64` and `linux/arm64`, so the same tag works on a
 python3 tests/test_provider.py
 ```
 
-127 tests. TVmaze, fanart.tv and Plex's theme library are stubbed, so they run offline. They cover the config fallbacks, every id and guid form matching understands, seasons whose show has to be found by title (same-named shows, years, country tags, accents and non-Latin titles, using TVmaze's real answers), how show matches are ranked, HTML in summaries, the rate limiter and 429 handling, the cache, how episode orders and specials are listed, requested and carried in keys, how cast and crew are split by job, season details and posters, episode guests, theme lookups and block pages, how fanart.tv art is picked, ordered and kept out of the way when fanart.tv is down, and the repair script.
+TVmaze, fanart.tv and Plex's theme library are stubbed, so the tests run offline and need no keys. They cover matching (every id and guid form, and same-named shows using TVmaze's real answers), episode orders and specials, cast and crew, the rate limiter and cache, fanart.tv art, and the repair script.
+
+## Documentation
+
+- **[Configuration](https://github.com/o51r15/TVmaze-Provider/wiki/Configuration)**: every environment variable
+- **[Endpoints](https://github.com/o51r15/TVmaze-Provider/wiki/Endpoints)**: the HTTP side
+- **[Episode Ordering](https://github.com/o51r15/TVmaze-Provider/wiki/Episode-Ordering)**: how TVmaze's alternate lists get into Plex's menu, and how specials are numbered
+- **[Plex Provider API Notes](https://github.com/o51r15/TVmaze-Provider/wiki/Plex-Provider-API-Notes)**: undocumented behaviour, found the hard way
+- **[Troubleshooting](https://github.com/o51r15/TVmaze-Provider/wiki/Troubleshooting)**: start here when nothing matches
+
+Outside this repo: Plex's [metadata providers API](https://developer.plex.tv/pms/) (the spec this follows) and its [announcement](https://forums.plex.tv/t/announcement-custom-metadata-providers/934384), the [TVmaze API](https://www.tvmaze.com/api), and [fanart.tv](https://fanart.tv/) for the optional artwork.
 
 ## Requirements
 
@@ -210,17 +205,9 @@ python3 tests/test_provider.py
 - Docker, the Windows exe, or Python 3.9+ to run from source
 - Plex has to be able to reach the service over the network
 
-## Tech stack
+## Related projects
 
-Python 3.9+ (`python:3.15-slim` in the image), Flask, gunicorn (waitress and PyInstaller for the Windows exe), `requests`, an in-process cache, and GitHub Actions publishing to GHCR and the releases.
-
-## Links
-
-- [Plex metadata providers API](https://developer.plex.tv/pms/), the spec this follows
-- [Custom metadata providers announcement](https://forums.plex.tv/t/announcement-custom-metadata-providers/934384)
-- [TVmaze API](https://www.tvmaze.com/api)
-- [fanart.tv](https://fanart.tv/), for the optional artwork and an API key
-- [Issues](https://github.com/o51r15/TVmaze-Provider/issues)
+- [TheTVDB-Provider](https://github.com/o51r15/TheTVDB-Provider) is the same kind of provider for TheTVDB. It needs your own TheTVDB API key, and it has the absolute order this one can't offer.
 
 ## Contributing
 

@@ -74,24 +74,12 @@ as "not found".
 
 Credentials never get logged, echoed, or written to disk.
 
-## Style
-
-Plain Python, standard library where it will do, no new runtime dependencies
-without a reason that's worth stating in the PR.
-
-Docstrings explain why a thing is the way it is, especially when it looks
-wrong. Half the non-obvious code here exists because Plex does something
-undocumented, and the comment saying so is the point.
-
-Keep commits focused, one logical change each, and write the subject in the
-imperative: "Fix season poster lookup for DVD order", not "fixed stuff".
-
 ## Pull requests
 
 Open against `main`. CI builds the image and runs the tests on every push.
 
-Say what broke and how you reproduced it. A PR that fixes a real symptom with
-three lines beats a refactor, every time.
+Say what broke and how you reproduced it, and keep each commit to one change.
+A three-line fix for a real symptom is more welcome than a refactor.
 
 ## Scope
 
