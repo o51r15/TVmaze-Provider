@@ -10,6 +10,7 @@ https://developer.plex.tv/pms/  (API Info -> Metadata Providers).
 Data from TVmaze (https://www.tvmaze.com), CC BY-SA 4.0.
 """
 import logging
+import re
 
 from flask import Flask, jsonify, request
 
@@ -19,6 +20,21 @@ from . import fanart, series, tvmaze
 log = logging.getLogger(__name__)
 
 PATH = '/tvmaze'
+IDENTIFIER_RE = re.compile(r'^tv\.plex\.agents\.custom\.[A-Za-z0-9.]+$')
+
+
+def identifier_problems():
+    """What's wrong with TVMAZE_IDENTIFIER, as log lines; [] when nothing.
+
+    Plex takes a provider with a malformed identifier without complaint
+    and then fails every match ("Invalid metadata type (-1)" in its log,
+    nothing in the library), which is hard to trace back to the setting.
+    From TheTVDB-Provider.
+    """
+    if IDENTIFIER_RE.match(config.identifier or ''):
+        return []
+    return ['TVMAZE_IDENTIFIER=%r: Plex needs tv.plex.agents.custom. '
+            'followed by letters, numbers and dots only' % config.identifier]
 
 
 def create_app():
@@ -93,5 +109,17 @@ def create_app():
     else:
         log.info('no TVmaze credentials set; using the public API')
 
+    # The file is opened at import, before logging is set up, so its state
+    # is said again here where it will be seen.
+    store = tvmaze._cache.store
+    if store is not None and store.enabled:
+        log.info('cache file %s: %d entries kept from before',
+                 store.path, store.rows())
+    elif store is not None:
+        log.error('TVMAZE_CACHE_FILE is set but not in use, so the cache is '
+                  'in memory only: %s', store.error)
+
+    for problem in identifier_problems():
+        log.error(problem)
     log.info('provider %s registered at %s', config.identifier, PATH)
     return app

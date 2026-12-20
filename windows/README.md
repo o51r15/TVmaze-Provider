@@ -28,6 +28,10 @@ Windows-only settings in `tvmaze-provider.env`:
 | `TVMAZE_LOG_FILE` | `true` | Also log to `tvmaze-provider.log`, rolled at 5 MB, three kept |
 | `TVMAZE_LOG_LEVEL` | `INFO` | Same as Docker |
 
+`TVMAZE_CACHE_FILE` works here too. A plain name, like
+`TVMAZE_CACHE_FILE=tvmaze-cache.db`, puts the file next to the exe, so the
+cache survives a restart.
+
 Change a setting, then close the window and run the exe again. It runs
 while its window is open. Windows Firewall asks on first run: allow private
 networks if Plex is on another machine.

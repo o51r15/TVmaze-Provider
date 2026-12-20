@@ -24,13 +24,15 @@ import time
 
 import requests
 
+from . import cache_store
 from .cache_core import Cache, MISSING, NEGATIVE
 from .config import config
 
 log = logging.getLogger(__name__)
 
 _local = threading.local()
-_cache = Cache(max_entries=config.cache_max_entries)
+_cache = Cache(max_entries=config.cache_max_entries,
+               store=cache_store.shared(config), namespace='tvmaze')
 
 _auth = {'disabled': False}
 
@@ -63,6 +65,8 @@ def cache_stats():
         'negativeTtl': config.negative_cache_ttl,
         'rateLimited': _pacer.limited,
     })
+    store = _cache.store
+    stats['file'] = store.stats() if store is not None else {'enabled': False}
     return stats
 
 
@@ -315,6 +319,25 @@ def episode(episode_id):
 # answers every request with a Cloudflare block page), it is left alone
 # for a while instead of being asked again for every show.
 _theme_down = {'until': 0.0, 'warned': None}
+
+
+def episode_missing(episode_id):
+    """True when TVmaze said it has no such episode (a 404, remembered),
+    as against not answering. Call after episode() returned None."""
+    key = ('episodes/%s' % episode_id,
+           tuple(sorted({'embed[]': EPISODE_EMBEDS}.items())))
+    return _cache.peek(key) is NEGATIVE
+
+
+def episode_cached(episode_id):
+    """episode() only if it's already cached (memory or the cache file),
+    else None. Never calls TVmaze."""
+    key = ('episodes/%s' % episode_id,
+           tuple(sorted({'embed[]': EPISODE_EMBEDS}.items())))
+    found = _cache.get(key, config.episode_cache_ttl)
+    if found is MISSING or found is NEGATIVE:
+        return None
+    return _as_dict(found)
 
 
 def theme_url(tvdb_id):

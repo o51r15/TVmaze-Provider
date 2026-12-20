@@ -13,7 +13,10 @@ COPY wsgi.py .
 # The repair script, for docker exec (see the README).
 COPY tools/ ./tools/
 
-RUN useradd --create-home --uid 1000 tvmaze
+RUN useradd --create-home --uid 1000 tvmaze \
+ && mkdir /data && chown tvmaze:tvmaze /data
+# Only used when TVMAZE_CACHE_FILE points here (/data/cache.db). Owned by
+# tvmaze so a named volume mounted on it is writable without a chown.
 USER tvmaze
 
 # 8082, so this can run alongside providers on 8080 and 8081.

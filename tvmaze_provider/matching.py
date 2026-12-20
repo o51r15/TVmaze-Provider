@@ -72,13 +72,45 @@ def strip_known(text):
     return text, year, country
 
 
-def name_forms(text):
-    """The comparable forms of a name: as it is, and without its trailing
-    year and country tags, which are checked apart."""
+LEADING_ARTICLE_RE = re.compile(r'^\s*(?:the|a|an)\s+', re.I)
+
+
+def spellings(text):
+    """A name as written, without a leading "The"/"A"/"An", and with "&"
+    read as "and": folders write "Fall Guy" and "Captain Caveman & Son"
+    for "The Fall Guy" and "Captain Caveman and Son". From
+    TheTVDB-Provider."""
+    text = mapping.text_of(text)
+    anded = re.sub(r'\s*&\s*', ' and ', text)
+    return {text, anded, LEADING_ARTICLE_RE.sub('', text),
+            LEADING_ARTICLE_RE.sub('', anded)}
+
+
+def _written_forms(text):
+    """A name and its tag-less form, without the article and "&"
+    spellings."""
     bare = strip_known(text)[0]
     forms = {comparable(text), comparable(bare)}
     forms.discard('')
     return forms
+
+
+def name_forms(text):
+    """The comparable forms of a name: as it is, without its trailing year
+    and country tags (checked apart), and each of those without a leading
+    article and with "&" as "and"."""
+    forms = set()
+    for spelling in spellings(text):
+        forms |= _written_forms(spelling)
+    return forms
+
+
+def named_as_written(query, name):
+    """Named as the query is written, not only once a leading article is
+    added or dropped or "&" read as "and": "Ghost Game" is a show called
+    "Ghost Game" before it is one called "The Ghost Game"."""
+    wanted = _written_forms(query)
+    return bool(wanted) and bool(wanted & _written_forms(name))
 
 
 def show_country(show):
@@ -115,21 +147,138 @@ def has_name(show, wanted, akas=None):
     return ''
 
 
-def rank(results, wanted, year=None, country=None):
+def year_bucket(show, year):
+    """0 within a year of the asked year (or no year asked), 1 when TVmaze
+    has no year for the show, 2 further out. The same lines match_scores
+    draws, so ranking never puts a show it scores lower ahead."""
+    if not year:
+        return 0
+    found = show_year(show)
+    if not found.isdigit():
+        return 1
+    return 0 if abs(int(found) - int(year)) <= 1 else 2
+
+
+def _year_distance(show, year):
+    found = show_year(show)
+    if not year or not found.isdigit():
+        return 99
+    return abs(int(found) - int(year))
+
+
+def wrong_country(show, country):
+    """A "(US)" tag that the show's country rules out. A show with no
+    country on TVmaze (most streaming shows) isn't ruled out."""
+    found = show_country(show)
+    return bool(country) and bool(found) and found != country
+
+
+def _country_rank(show, country):
+    """0 the tag's country, 1 no country on TVmaze, 2 another country;
+    all 0 when there's no tag."""
+    if not country:
+        return 0
+    found = show_country(show)
+    if not found:
+        return 1
+    return 0 if found == country else 2
+
+
+# Named as written before named only through an article or "&", at the
+# same year line or the next: "Ghost Game" (2024) is a show called "Ghost
+# Game", not "The Ghost Game" (2025). From TheTVDB-Provider.
+_TIERS = {(True, 0): 0, (True, 1): 1, (False, 0): 2, (False, 1): 3,
+          (True, 2): 4, (False, 2): 5}
+
+
+def rank(results, wanted, year=None, country=None, query=None):
     """Search rows with the show Plex means first, for the show match.
 
     TVmaze ranks by how well the text matches, so a different show with
     the same name, or a longer name that contains it, can come first; and
     Plex's automatic match takes the top result. Shows with the name come
-    first; among them the one with the year, then the one from the
-    country in the title's tag. Otherwise TVmaze's order is kept.
+    first. Among them: within a year of the asked year, then with no year,
+    then further out (match_scores' lines; ranking by the exact year alone
+    put a same-named show from the asked year ahead of the one a year off
+    that the folder meant); named as written ahead of named only with an
+    article; the country in a "(US)" tag; the nearer year. Otherwise
+    TVmaze's order is kept.
     """
+    rows = [r for r in results or [] if isinstance(r, dict)]
+    order = {id(r): i for i, r in enumerate(rows)}
+
     def key(show):
         named = bool(has_name(show, wanted))
-        right_year = bool(year) and show_year(show) == year
-        right_country = bool(country) and show_country(show) == country
-        return (not named, not right_year, not right_country)
-    return sorted(results or [], key=key)
+        written = bool(query) and named_as_written(query, show.get('name'))
+        return (not named, _TIERS[(written or not query,
+                                   year_bucket(show, year))],
+                _country_rank(show, country), _year_distance(show, year),
+                order[id(show)])
+    return sorted(rows, key=key)
+
+
+# Match scores. Plex takes the top result of an automatic match only when
+# it scores high enough; the line isn't documented for custom providers,
+# and Plex's older agents used roughly 80. A guess (a show that isn't
+# named like the title, or is years off) stays well under it, so a show
+# TVmaze doesn't have is left unmatched rather than matched wrong. Fix
+# Match still lists every result. Same numbers as TheTVDB-Provider.
+SCORE_SURE, SCORE_FLOOR = 100, 82
+SCORE_NO_YEAR, SCORE_YEARS_OFF, SCORE_GUESS = 75, 60, 50
+
+
+def match_scores(rows, wanted, year=None, country=None, trusted=()):
+    """A score per row, in the rows' order, never rising.
+
+    Named like the query and within a year of the asked year (or no year
+    asked): 100, then 98, ... down to 82. Named, with no year on TVmaze:
+    75. Named but further out, or from another country than a "(US)" tag
+    says: 60. Anything else is a guess: 50 and down. `trusted` holds the
+    ids of shows a narrower search already vouched for; they count as
+    named.
+    """
+    out, last, seen = [], SCORE_SURE, {}
+    for row in rows:
+        named = show_id(row) in trusted or bool(has_name(row, wanted))
+        found = show_year(row)
+        if not named:
+            base, floor = SCORE_GUESS, 1
+        elif wrong_country(row, country):
+            base, floor = SCORE_YEARS_OFF, 51
+        elif not year or (found.isdigit() and
+                          abs(int(found) - int(year)) <= 1):
+            base, floor = SCORE_SURE, SCORE_FLOOR
+        elif not found.isdigit():
+            base, floor = SCORE_NO_YEAR, 61
+        else:
+            base, floor = SCORE_YEARS_OFF, 51
+        step = seen.get(base, 0)
+        seen[base] = step + 1
+        score = min(last, max(floor, base - 2 * step))
+        out.append(score)
+        last = score
+    return out
+
+
+def fits(show, hints, akas=None):
+    """Does a show an id pointed at agree with the item Plex is matching?
+
+    Plex sends the ids an item already carries, and keeps them after an
+    Unmatch, so a wrong match came straight back with the next match: the
+    ids it left behind pointed at the wrong show again. An id from a guid
+    must fit: within a year of the item's year, or, with no year to
+    compare, named like its title. With neither a year nor a title there
+    is nothing to disagree with. From TheTVDB-Provider.
+    """
+    year = mapping.hint_year(hints)
+    found = show_year(show)
+    if year and found.isdigit():
+        return abs(int(found) - int(year)) <= 1
+    query = mapping.clean_title(mapping.hint(hints, mapping.TITLE_KEYS))
+    wanted = name_forms(query)
+    if not wanted:
+        return True
+    return bool(has_name(show, wanted, akas))
 
 
 def pick(results, wanted, year=None, country=None, akas_of=None, log=None):

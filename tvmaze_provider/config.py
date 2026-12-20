@@ -71,6 +71,13 @@ class Config(object):
     # Plex retries a failed lookup hard; remember absences briefly.
     negative_cache_ttl = _int('TVMAZE_NEGATIVE_CACHE_TTL', 300)
     cache_max_entries = _int('TVMAZE_CACHE_MAX_ENTRIES', 2000)
+    # Optional: also keep the cache in this SQLite file, so a restart or an
+    # update doesn't start cold (and doesn't spend TVmaze's rate limit
+    # fetching everything again). Empty (the default) keeps it in memory
+    # only, exactly as before. Same TTLs either way. Capped by size, oldest
+    # dropped first; entries are compressed.
+    cache_file = _str('TVMAZE_CACHE_FILE', '').strip()
+    cache_file_max_mb = max(1, _int('TVMAZE_CACHE_FILE_MAX_MB', 500))
 
     # --- provider identity ---
     identifier = _str('TVMAZE_IDENTIFIER', 'tv.plex.agents.custom.tvmaze')
@@ -102,10 +109,15 @@ class Config(object):
     # heading. Other crew (casting, art direction, associate producers)
     # has no Plex heading and is never sent.
     include_crew = _bool('TVMAZE_INCLUDE_CREW', True)
-    # Guest stars, directors and writers on episodes in season lists. One
-    # extra TVmaze call per episode (cached a day), against TVmaze's rate
-    # limit, so it's off; a single-episode refresh gets them either way.
-    episode_people = _bool('TVMAZE_EPISODE_PEOPLE', False)
+    # Guest stars, directors and writers on episodes in season lists, which
+    # is how Plex loads episodes on a show refresh. One extra TVmaze call
+    # per episode, cached a day, at TVmaze's rate limit (about two a
+    # second), so each request spends at most TVMAZE_EPISODE_PEOPLE_BUDGET
+    # seconds on them and answers with what it has; the rest come with
+    # later refreshes as the cache fills. A single-episode refresh always
+    # gets them. Set false to save the calls.
+    episode_people = _bool('TVMAZE_EPISODE_PEOPLE', True)
+    episode_people_budget = _int('TVMAZE_EPISODE_PEOPLE_BUDGET', 30)
     # Theme music from Plex's own theme library, keyed by the TheTVDB id
     # TVmaze has for most shows. Each show is checked at most once a week.
     # Off by default: as of December 2026 tvthemes.plexapp.com answers
@@ -118,6 +130,11 @@ class Config(object):
     collections_from_networks = _bool('TVMAZE_COLLECTIONS_FROM_NETWORKS',
                                       False)
     collections_from_genres = _bool('TVMAZE_COLLECTIONS_FROM_GENRES', False)
+    # Outside ids in each show's Guid list, which Seerr, Kometa, Tautulli
+    # and the like read. TVmaze has IMDb and TheTVDB ids for most shows (no
+    # TMDB ids). Both on; each can be turned off on its own.
+    guid_imdb = _bool('TVMAZE_GUID_IMDB', True)
+    guid_tvdb = _bool('TVMAZE_GUID_TVDB', True)
 
     # --- fanart.tv ---
     # Optional. With a key, fanart.tv's posters, backgrounds, logos and

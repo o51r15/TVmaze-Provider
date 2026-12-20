@@ -22,6 +22,7 @@ season 0 and numbered in air-date order.
 """
 import logging
 import re
+import time
 from datetime import date
 
 from flask import Blueprint, jsonify, request
@@ -512,20 +513,38 @@ def with_people(rows):
     and shared with single-episode requests. A failed call leaves that
     episode without people, never fails the list. Returns copies; the
     cached rows are shared.
+
+    On by default since 1.3.0, as in TheTVDB-Provider, but with a time
+    limit TheTVDB doesn't need: TVmaze allows about two calls a second, so
+    a cold 250-episode season would take two minutes, past the ~90 s Plex
+    waits for an answer. Episodes already cached always get their people;
+    uncached ones are fetched for up to TVMAZE_EPISODE_PEOPLE_BUDGET
+    seconds per request, and the rest go out without people this time and
+    fill in on later refreshes as the cache warms.
     """
     if not config.episode_people:
         return rows
-    out = []
+    deadline = time.monotonic() + max(0, config.episode_people_budget)
+    out, skipped = [], 0
     for row in rows:
         ep = row.get('ep') or {}
         if row.get('id') is not None and '_embedded' not in ep:
-            full = tvmaze.episode(row['id'])
+            full = tvmaze.episode_cached(row['id'])
+            if full is None:
+                if time.monotonic() < deadline:
+                    full = tvmaze.episode(row['id'])
+                else:
+                    skipped += 1
             embedded = (full or {}).get('_embedded') or {}
             if embedded:
                 row = dict(row, ep=dict(ep, _embedded={
                     'guestcast': embedded.get('guestcast') or [],
                     'guestcrew': embedded.get('guestcrew') or []}))
         out.append(row)
+    if skipped:
+        log.info('episode people: %d of %d episodes left for a later '
+                 'refresh (over the %d s limit)', skipped, len(rows),
+                 config.episode_people_budget)
     return out
 
 
@@ -631,6 +650,95 @@ def search_title(query):
     return results
 
 
+def _title_parts(query):
+    """The pieces of a long title, most specific first: "Star Wars: The
+    Clone Wars" -> The Clone Wars, then Star Wars (an "Episode ..." or
+    "Part ..." piece on its own is skipped)."""
+    pieces = [p.strip() for p in re.split(r'\s*:\s+|\s+[-\u2013\u2014]\s+',
+                                          query) if p.strip()]
+    if len(pieces) < 2:
+        return []
+    return [p for p in reversed(pieces)
+            if len(p) >= 3 and not re.match(r'^(episode|part|vol(ume)?)\b',
+                                            p, re.I)]
+
+
+def search_named(query):
+    """-> (results, ids of rows found by searching a piece of the title,
+    which count as named), or (None, set()) when TVmaze didn't answer.
+
+    Ported from TheTVDB-Provider: a search can miss a show it has under a
+    slightly different form of the name. With nothing named like the
+    query, the title is searched again without its leading article, with
+    "&" as "and" and as a space, then without its last one, two, three
+    words (keeping only shows named like the whole query). A long title
+    that finds nothing at all is tried in pieces (the part after a colon
+    or dash first), keeping only shows whose name holds every piece.
+    """
+    results = search_title(query)
+    if results is None:
+        return None, set()
+    wanted = matching.name_forms(query)
+
+    def named(rows):
+        return [r for r in rows or []
+                if isinstance(r, dict) and matching.has_name(r, wanted)]
+
+    if not named(results):
+        variants = []
+        bare = matching.LEADING_ARTICLE_RE.sub('', query)
+        if bare != query and len(bare) >= 3:
+            variants.append(bare)
+        if '&' in query:
+            variants += [re.sub(r'\s*&\s*', ' and ', query).strip(),
+                         re.sub(r'\s*&\s*', ' ', query).strip()]
+        words = query.split()
+        variants += [' '.join(words[:-cut]) for cut in (1, 2, 3)
+                     if len(words) - cut >= 2]
+        for text in variants:
+            found = named(tvmaze.search(text))
+            if found:
+                results = found + results
+                break
+    trusted = set()
+    if not results:
+        pieces = _title_parts(query)
+        every = [matching.comparable(p) for p in pieces]
+        for piece in pieces:
+            # A show counts only if its name holds every piece.
+            found = [r for r in tvmaze.search(piece) or []
+                     if isinstance(r, dict) and
+                     all(w and w in matching.comparable(r.get('name'))
+                         for w in every)]
+            if found:
+                results = found
+                trusted = {matching.show_id(r) for r in found}
+                break
+    seen, unique = set(), []
+    for row in results:
+        key = matching.show_id(row)
+        if key and key not in seen:
+            seen.add(key)
+            unique.append(row)
+    return unique, trusted
+
+
+def for_request(items, hints):
+    """The match results to answer with.
+
+    Fix Match (manual) gets every result, best first. An automatic match
+    gets only sure ones (matching.SCORE_FLOOR and up), capped at
+    TVMAZE_MAX_RESULTS, and nothing at all when none is sure. Plex applies
+    the top result of an automatic match whatever its score, so a show
+    TVmaze doesn't have used to be matched to whatever came first. An item
+    left unmatched can be fixed; a wrong match looks right.
+    """
+    if truthy(hints.get('manual')):
+        return items
+    return [i for i in items
+            if i.get('score', 0) >= matching.SCORE_FLOOR][:config.max_results]
+
+
 def make_tv_provider(name, identifier, title):
     bp = Blueprint(name, __name__)
 
@@ -708,56 +816,85 @@ def make_tv_provider(name, identifier, title):
 
     # ------------------------------------------------------------- matching
 
-    def show_from_hints(hints):
-        """A TVmaze show id from a guid or id hint, else None.
+    def show_candidates(hints):
+        """TVmaze show ids from guids and id hints, best first, as
+        (id, from_guid). from_guid marks an id Plex sent with the item,
+        which has to fit the item before a show match uses it (see
+        matching.fits); an id written into the folder or file name was
+        put there on purpose.
 
         Our own guid is always honoured; TVMAZE_MATCH_BY_ID_HINT governs
         the rest.
         """
         own = mapping.own_guid_id(hints, identifier)
         if own:
-            return own
+            yield own, True
         if not config.match_by_id_hint:
-            return None
+            return
+        written = set()
+        for keys in (mapping.TITLE_KEYS, mapping.FILE_KEYS):
+            written |= {pair for pair in mapping.external_ids(
+                {'title': mapping.hint(hints, keys)})}
         for kind, value in mapping.external_ids(hints, identifier):
+            from_guid = (kind, value) not in written
             if kind == 'tvmaze':
-                return value
+                yield value, from_guid
+                continue
             found = tvmaze.lookup(**{kind: value})
             if found and found.get('id'):
-                return mapping.text_of(found['id'])
+                yield mapping.text_of(found['id']), from_guid
+
+    def show_from_hints(hints):
+        """The first show id from show_candidates, as a season match uses
+        it (its parent show's ids), else None."""
+        for found, _ in show_candidates(hints):
+            return found
         return None
 
     def match_show(hints):
-        show_id = show_from_hints(hints)
-        if show_id:
+        """-> (items, None) or (None, an error response)."""
+        tried = set()
+        for show_id, from_guid in show_candidates(hints):
+            if show_id in tried:
+                continue
+            tried.add(show_id)
             loaded = load_show(show_id)
             if not loaded:
-                # No such show is no match; TVmaze not answering is a 503
-                # Plex retries, not an empty answer it keeps.
-                return box([]) if tvmaze.show_missing(show_id) \
-                    else unavailable()
-            item = loaded[0]
+                if tvmaze.show_missing(show_id):
+                    continue
+                # TVmaze not answering is a 503 Plex retries, not an
+                # empty answer it keeps.
+                return None, unavailable()
+            item, show = loaded
+            if from_guid and not matching.fits(show, hints):
+                log.info('[%s] show %s from the item\'s ids doesn\'t fit '
+                         '%r; not using it', name, show_id,
+                         mapping.hint(hints, mapping.TITLE_KEYS))
+                continue
             item['score'] = 100
-            return box([item])
+            return [item], None
 
         query = mapping.clean_title(mapping.hint(hints, mapping.TITLE_KEYS))
         if not query and config.match_by_filename:
             query = mapping.clean_title(mapping.hint(hints, mapping.FILE_KEYS))
         if not query:
-            return box([])
+            return [], None
 
-        results = search_title(query)
+        results, trusted = search_named(query)
         if results is None:
             # A failed search is not 'no such show'.
-            return unavailable()
+            return None, unavailable()
         # TVmaze search takes no year or country, and ranks by text alone,
-        # so a longer name or a same-named show can come first; Plex's
-        # automatic match takes the top result. Shows with the name come
-        # first, then the year, then the country in a "(US)" tag.
+        # so a longer name or a same-named show can come first, and Plex's
+        # automatic match takes the top result. See matching.rank and
+        # matching.match_scores.
         raw = mapping.text_of(mapping.hint(hints, mapping.TITLE_KEYS))
         country = matching.strip_known(raw)[2] if raw else None
-        results = matching.rank(results, matching.name_forms(query),
-                                mapping.hint_year(hints), country)
+        year = mapping.hint_year(hints)
+        wanted = matching.name_forms(query)
+        results = matching.rank(results, wanted, year, country, query)
+        scores = matching.match_scores(results, wanted, year, country,
+                                       trusted)
 
         items = []
         for idx, show in enumerate(results):
@@ -768,8 +905,11 @@ def make_tv_provider(name, identifier, title):
                 'guid': '%s://show/%s' % (identifier, rk),
                 'type': 'show',
                 'title': mapping.text_of(show.get('name')),
-                'score': max(1, 100 - idx * 2),
+                'score': scores[idx],
             }
+            guids = mapping.external_guids(show)
+            if guids:
+                item['Guid'] = guids
             show_year = mapping.year_of(show)
             if show_year:
                 item['year'] = show_year
@@ -780,13 +920,7 @@ def make_tv_provider(name, identifier, title):
             if thumb:
                 item['thumb'] = thumb
             items.append(item)
-
-        start, size = paging()
-        # Truncate to the automatic-match cap BEFORE paging and report the
-        # true size.
-        if not hints.get('manual'):
-            items = items[:config.max_results]
-        return box(items[start:start + size], offset=start, total=len(items))
+        return for_request(items, hints), None
 
     def show_from_title(hints):
         """-> (show id or None, search failed).
@@ -828,7 +962,7 @@ def make_tv_provider(name, identifier, title):
             _, tag_year, tag_country = matching.strip_known(text)
             year = year or tag_year
             country = country or tag_country
-        results = search_title(query)
+        results, _ = search_named(query)
         if results is None:
             return None, True
 
@@ -921,7 +1055,14 @@ def make_tv_provider(name, identifier, title):
         except (TypeError, ValueError):
             mtype = 0
         if mtype == SHOW:
-            return match_show(hints)
+            items, error = match_show(hints)
+            if error is not None:
+                return error
+            # Paged after the automatic-match cap, with the true size: cut
+            # to the page first, every page after the first came back empty.
+            start, size = paging()
+            return box(items[start:start + size], offset=start,
+                       total=len(items))
         if mtype == SEASON:
             return match_season(hints)
         if mtype == EPISODE:
@@ -1082,8 +1223,14 @@ def make_tv_provider(name, identifier, title):
         if kind is None:
             return bad_key()
         art = []
+        # TVmaze not answering is not "no artwork": an empty answer could
+        # be taken as final, a 503 is tried again (TheTVDB-Provider does
+        # the same). A show or episode TVmaze says is gone still gets an
+        # empty list, since Plex retries a 404 hard.
         if kind == 'episode':
             ep = tvmaze.episode(ident)
+            if ep is None and not tvmaze.episode_missing(ident):
+                return unavailable()
             url = mapping.image_url((ep or {}).get('image'))
             if url:
                 art = [{'type': 'snapshot', 'url': url,
@@ -1093,12 +1240,16 @@ def make_tv_provider(name, identifier, title):
             # only: both number seasons the way aired order does.
             if korder == AIRED:
                 show = tvmaze.show(ident)
+                if show is None and not tvmaze.show_missing(ident):
+                    return unavailable()
                 if show:
                     art = season_images(
                         show, season_no, korder,
                         season_rows(ident, korder).get(season_no))
         else:
             show = tvmaze.show(ident)
+            if show is None and not tvmaze.show_missing(ident):
+                return unavailable()
             if show:
                 show_name = mapping.text_of(show.get('name'))
                 art = mapping.images_for(show, tvmaze.images(ident),

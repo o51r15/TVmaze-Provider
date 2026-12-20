@@ -195,10 +195,26 @@ def external_ids(hints, identifier=None):
     return out
 
 
+_FILE_EXT_RE = re.compile(r'\.[A-Za-z0-9]{2,4}$')
+
+
+def looks_like_path(text):
+    """A file path rather than a title with a slash in it.
+
+    "Love/Hate" and "Dark/Web" are titles: cutting them at the slash
+    searched for "Hate" and "Web". A backslash, two or more slashes, or a
+    slash and a file extension make it a path. From TheTVDB-Provider.
+    """
+    text = text_of(text)
+    if '\\' in text or text.count('/') >= 2:
+        return True
+    return '/' in text and bool(_FILE_EXT_RE.search(text))
+
+
 def clean_title(text):
     """A searchable show title out of a title or filename hint."""
     text = text_of(text)
-    if config.strip_path:
+    if config.strip_path and looks_like_path(text):
         text = re.split(r'[\\/]', text)[-1]
     text = re.sub(r'\.(mkv|mp4|avi|m4v|ts|mov|wmv|flv|mpg)$', '', text,
                   flags=re.I)
@@ -243,11 +259,40 @@ def hint_year(hints):
             return found.group(1)
         if keys is FILE_KEYS:
             name = re.split(r'[\\/]', raw.strip())[-1]
-            found = YEAR_RE.search(name)
-            if found and ' ' not in name.strip() and \
-                    name.strip().find(found.group(1)) > 0:
-                return found.group(1)
+            if name.strip() and ' ' not in name.strip():
+                found = file_title_year(name)[1]
+                if found:
+                    return found
     return None
+
+
+_RELEASE_TAG_RE = re.compile(
+    r'^(?:\d{3,4}p|4k|uhd|bluray|blu-ray|bdrip|brrip|web-?dl|webrip|web|'
+    r'hdtv|dvdrip|remux|hdr|x26[45]|h\.?26[45]|hevc|proper|repack|extended|'
+    r'unrated|remastered|s\d{1,2}e\d{1,3}|s\d{1,2})$', re.I)
+
+
+def file_title_year(path):
+    """(title words, year) from a release-style file name, year or None.
+
+    The year is the last year-like word before the first release tag
+    (S01E01, 1080p, WEB-DL...), so The.Expanse.2015.S01E01 is "The
+    Expanse" from 2015, 2001.Nights.2023.S01E01 is "2001 Nights" from
+    2023, and a name that is only a year before its tags (1923.S01E01)
+    is a title with no year. From TheTVDB-Provider: the first year-like
+    word was taken before, so a show named with a year got that year.
+    """
+    name = re.split(r'[\\/]', text_of(path))[-1]
+    name = _FILE_EXT_RE.sub('', name)
+    words = [w for w in re.split(r'[\s._]+', name) if w]
+    for i, word in enumerate(words):
+        if i and _RELEASE_TAG_RE.match(word.strip('()[]')):
+            words = words[:i]
+            break
+    year = None
+    if len(words) > 1 and YEAR_RE.fullmatch(words[-1].strip('()[]')):
+        year = words.pop().strip('()[]')
+    return ' '.join(words), year
 
 
 # ------------------------------------------------------------------- imagery
@@ -404,12 +449,24 @@ def network_and_country(show):
     return out
 
 
-def external_guids(show):
-    """Plex Guid entries from a show's externals."""
+_IMDB_ID_RE = re.compile(r'^tt\d+$')
+
+
+def external_guids(show, settings=None):
+    """Plex Guid entries from a show's externals: imdb:// and tvdb://.
+
+    Seerr reads ids only from this list, and Kometa, Tautulli and the like
+    read it too (TheTVDB-Provider #21). A value that isn't a valid id is
+    left out. Each source has its own TVMAZE_GUID_* switch, read from
+    `settings` (the caller's config) when given. TVmaze has no TMDB ids.
+    """
+    settings = settings or config
     ext = (show or {}).get('externals') or {}
     out = []
-    if ext.get('imdb'):
-        out.append({'id': 'imdb://%s' % ext['imdb']})
-    if ext.get('thetvdb'):
-        out.append({'id': 'tvdb://%s' % ext['thetvdb']})
+    imdb = text_of(ext.get('imdb')).strip()
+    if settings.guid_imdb and _IMDB_ID_RE.match(imdb):
+        out.append({'id': 'imdb://%s' % imdb})
+    tvdb = text_of(ext.get('thetvdb')).strip()
+    if settings.guid_tvdb and tvdb.isdigit():
+        out.append({'id': 'tvdb://%s' % tvdb})
     return out

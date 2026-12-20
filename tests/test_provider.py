@@ -8,6 +8,8 @@ The provider tests carry over every Plex behaviour the TheTVDB provider
 had a test for, against Firefly-shaped TVmaze data.
 """
 import io
+import time
+import json
 import os
 import sys
 import unittest
@@ -519,9 +521,36 @@ class ProviderTest(unittest.TestCase):
                          'Serenity')
 
     def test_match_by_legacy_tvdb_guid(self):
+        # The id a library carries over from TheTVDB is used when the show
+        # fits the item: its title, or its year.
+        for body in ({'title': 'Firefly'},
+                     {'title': 'Serenity Valley', 'year': 2002}):
+            resp = self.client.post(
+                '/tvmaze/library/metadata/matches', json=dict(
+                    body, type=2,
+                    guid='com.plexapp.agents.thetvdb://78874?lang=en'))
+            show = resp.get_json()['MediaContainer']['Metadata'][0]
+            self.assertEqual((show['ratingKey'], show['score']),
+                             ('show-180', 100), body)
+
+    def test_leftover_guid_that_does_not_fit_is_not_used(self):
+        # Plex keeps an item's ids after an Unmatch, so a wrong match came
+        # straight back. An id from a guid must fit: here the item is a
+        # 2019 show called Something Else, and Firefly is neither.
+        for body in ({'title': 'Something Else'},
+                     {'title': 'Something Else', 'year': 2019}):
+            resp = self.client.post(
+                '/tvmaze/library/metadata/matches', json=dict(
+                    body, type=2, guid='tvdb://78874'))
+            items = resp.get_json()['MediaContainer']['Metadata']
+            self.assertNotIn('show-180', [i['ratingKey'] for i in items
+                                          if i['score'] >= 82], body)
+
+    def test_id_in_the_folder_name_is_trusted(self):
+        # An id written into the folder or file name was put there on
+        # purpose, so it doesn't have to fit.
         resp = self.client.post('/tvmaze/library/metadata/matches', json={
-            'type': 2, 'title': 'Something Else',
-            'guid': 'com.plexapp.agents.thetvdb://78874?lang=en'})
+            'type': 2, 'title': 'Something Else {tvdb-78874}'})
         show = resp.get_json()['MediaContainer']['Metadata'][0]
         self.assertEqual((show['ratingKey'], show['score']), ('show-180', 100))
 
@@ -625,9 +654,21 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual(show['Children']['size'], 2)
 
     def test_images_always_a_container(self):
+        # A show TVmaze says it hasn't got: an empty list, not a 404 Plex
+        # retries hard.
+        tvmaze.cache_clear()
+        tvmaze._cache.put(('shows/999', ()), cache_core.NEGATIVE)
         data = self.get('/library/metadata/show-999/images')
         self.assertEqual(data['MediaContainer']['Image'], [])
         self.get('/library/metadata/bogus/images', 404)
+
+    def test_images_when_tvmaze_is_down_are_503_not_empty(self):
+        # An empty list could be taken as final; a 503 is tried again.
+        tvmaze.cache_clear()
+        with mock.patch.object(tvmaze, 'show', lambda sid: None), \
+                mock.patch.object(tvmaze, 'episode', lambda eid: None):
+            for key in ('show-180', 'season-180-aired-1', 'ep-13005-aired'):
+                self.get('/library/metadata/%s/images' % key, 503)
 
     def test_unknown_show_is_404(self):
         self.get('/library/metadata/show-999', 404)
@@ -705,14 +746,43 @@ class ProviderTest(unittest.TestCase):
             calls.append(eid)
             return dict(EP_BY_ID[int(eid)], _embedded=dict(GUESTS))
 
+        tvmaze.cache_clear()
         with mock.patch.object(tvmaze, 'episode', counted):
-            plain = self.items(path)
+            with setting(episode_people=False):
+                plain = self.items(path)
             self.assertNotIn('Role', plain[0])
             self.assertEqual(calls, [])
-            with setting(episode_people=True):
-                rich = self.items(path)
+            # On by default from 1.3.0.
+            rich = self.items(path)
         self.assertEqual(rich[0]['Role'][0]['tag'], 'Mark Sheppard')
         self.assertEqual(len(calls), len(rich))
+
+    def test_episode_people_stop_at_the_time_limit(self):
+        # TVmaze allows about two calls a second, so a long season can't
+        # fetch every episode's people inside the ~90 s Plex waits.
+        # Cached episodes always get them; past the limit, the rest go
+        # out without people and fill in on a later refresh.
+        path = '/library/metadata/season-180-aired-1/children'
+        tvmaze.cache_clear()
+        calls = []
+
+        def counted(eid):
+            calls.append(eid)
+            return dict(EP_BY_ID[int(eid)], _embedded=dict(GUESTS))
+
+        def cached(eid):
+            return counted(eid) if str(eid) == '12996' else None
+
+        with mock.patch.object(tvmaze, 'episode', counted), \
+                mock.patch.object(tvmaze, 'episode_cached', cached), \
+                setting(episode_people_budget=0):
+            items = self.items(path)
+        with_people = [i['title'] for i in items if 'Role' in i]
+        # No time at all: only the one cached episode has people, and no
+        # uncached episode was fetched.
+        self.assertEqual(with_people, ['Ep2'])
+        self.assertEqual(calls, ['12996'])
+        self.assertEqual(len(items), 14)
 
     def test_failed_episode_people_call_never_fails_the_list(self):
         path = '/library/metadata/season-180-aired-1/children'
@@ -1350,10 +1420,15 @@ class ShowMatchRankTest(unittest.TestCase):
         return [i['ratingKey'] for i in items], searched
 
     def test_exact_name_before_a_right_year_with_another_name(self):
-        keys, _ = self.match({'title': 'Doctor Who', 'year': 2005},
-                             DOCTOR_WHO)
+        # Fix Match lists every result, best first.
+        keys, _ = self.match({'title': 'Doctor Who', 'year': 2005,
+                              'manual': 1}, DOCTOR_WHO)
         self.assertEqual(keys[:4], ['show-210', 'show-72724', 'show-766',
                                     'show-8430'])
+        # An automatic match gets only the sure one.
+        keys, _ = self.match({'title': 'Doctor Who', 'year': 2005},
+                             DOCTOR_WHO)
+        self.assertEqual(keys, ['show-210'])
 
     def test_country_tag_searched_without_it_and_used_to_rank(self):
         keys, searched = self.match({'title': 'Shameless (US)'}, SHAMELESS)
@@ -1640,6 +1715,554 @@ class RematchToolTest(unittest.TestCase):
         rc, text = self.run_tool(plex)
         self.assertEqual(rc, 2)
         self.assertIn('Plex rejected the token (HTTP 401)', text)
+
+
+class SureMatchTest(unittest.TestCase):
+    """Match scores, sure-only automatic matches, ranking and the wider
+    search, ported from TheTVDB-Provider (1.3.2 and after)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.stub = stub_client()
+        cls.stub.start()
+        from tvmaze_provider import app as app_mod
+        cls.client = app_mod.create_app().test_client()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.stub.stop()
+
+    def match(self, body, answers):
+        """POST a show match. `answers` maps a search text to its rows
+        (anything else finds nothing). -> (items, texts searched)."""
+        searched = []
+
+        def fake_search(query):
+            searched.append(query)
+            return [dict(r) for r in answers.get(query, [])]
+        with mock.patch.object(tvmaze, 'search', fake_search):
+            resp = self.client.post('/tvmaze/library/metadata/matches',
+                                    json=dict({'type': 2}, **body))
+        self.assertEqual(resp.status_code, 200)
+        return resp.get_json()['MediaContainer']['Metadata'], searched
+
+    def scores(self, items):
+        return [(i['ratingKey'], i['score']) for i in items]
+
+    def test_scores_never_rise_and_only_names_are_sure(self):
+        got = matching.match_scores(DOCTOR_WHO, {'doctorwho'}, '2005')
+        self.assertEqual(got[0], 100)
+        self.assertTrue(all(s < matching.SCORE_FLOOR for s in got[1:]), got)
+        self.assertEqual(got, sorted(got, reverse=True))
+        # The 2023 and 1963 Doctor Who: named, years off.
+        self.assertTrue(all(51 <= s <= 60 for s in got[1:3]), got)
+        # Doctor Who Confidential: a guess.
+        self.assertLessEqual(got[4], 50)
+
+    def test_show_tvmaze_lacks_is_left_unmatched(self):
+        # Plex applies the top result of an automatic match whatever its
+        # score, so a title TVmaze doesn't have used to become whatever
+        # came first. Fix Match still lists it, scored as a guess.
+        answers = {'Yellow Mirror': [row(305, 'Black Mirror', 2011, 'GB')]}
+        items, _ = self.match({'title': 'Yellow Mirror', 'year': 2026},
+                              answers)
+        self.assertEqual(items, [])
+        items, _ = self.match({'title': 'Yellow Mirror', 'year': 2026,
+                               'manual': 1}, answers)
+        self.assertEqual(self.scores(items), [('show-305', 50)])
+
+    def test_year_a_year_off_ranks_ahead_of_same_name_years_away(self):
+        # A folder says 2023 for a show that premiered in 2024; the 2005
+        # show of the same name used to come first.
+        answers = {'Avatar - The Last Airbender': [
+            row(1, 'Avatar: The Last Airbender', 2005, 'US'),
+            row(2, 'Avatar: The Last Airbender', 2024, 'US', web=True)]}
+        items, _ = self.match(
+            {'title': 'Avatar - The Last Airbender (2023)', 'manual': 1},
+            answers)
+        self.assertEqual(items[0]['ratingKey'], 'show-2')
+        self.assertEqual(items[0]['score'], 100)
+        self.assertLess(items[1]['score'], matching.SCORE_FLOOR)
+
+    def test_named_as_written_before_named_with_an_article(self):
+        answers = {'Ghost Game': [row(1, 'The Ghost Game', 2025, 'JP'),
+                                  row(2, 'Ghost Game', 2024, 'JP')]}
+        items, _ = self.match({'title': 'Ghost Game', 'year': 2024},
+                              answers)
+        self.assertEqual(items[0]['ratingKey'], 'show-2')
+
+    def test_title_without_its_article_is_searched(self):
+        show = row(9, 'Fresh Prince of Bel-Air', 1990, 'US')
+        items, searched = self.match(
+            {'title': 'The Fresh Prince of Bel-Air'},
+            {'Fresh Prince of Bel-Air': [show]})
+        self.assertIn('Fresh Prince of Bel-Air', searched)
+        self.assertEqual(self.scores(items), [('show-9', 100)])
+
+    def test_title_without_its_last_words_is_searched(self):
+        show = row(7, 'Wait Till Your Father Gets Home', 1972, 'US')
+        items, searched = self.match(
+            {'title': 'Wait Till Your Father Gets Home'},
+            {'Wait Till Your Father Gets': [show]})
+        self.assertEqual(self.scores(items), [('show-7', 100)])
+        # But only a show named like the whole title counts.
+        items, _ = self.match(
+            {'title': 'Wait Till Your Father Gets Home'},
+            {'Wait Till Your Father': [row(8, 'Wait Till Your Father',
+                                           2010, 'US')]})
+        self.assertEqual(items, [])
+
+    def test_title_pieces_must_all_be_in_the_name(self):
+        # "Marine: Earning the Title" searched as "Marine" found Marine
+        # Life (TheTVDB-Provider).
+        items, searched = self.match(
+            {'title': 'Marine: Earning the Title', 'manual': 1},
+            {'Marine': [row(3, 'Marine Life', 2015, 'US')]})
+        self.assertIn('Marine', searched)
+        self.assertEqual(items, [])
+
+    def test_country_tag_other_country_is_not_sure(self):
+        # "The Office (US)" when TVmaze only answers the UK show.
+        answers = {'The Office': [row(1292, 'The Office', 2001, 'GB')]}
+        items, _ = self.match({'title': 'The Office (US)'}, answers)
+        self.assertEqual(items, [])
+        items, _ = self.match({'title': 'The Office (US)', 'manual': 1},
+                              answers)
+        self.assertEqual(self.scores(items), [('show-1292', 60)])
+
+    def test_country_tag_prefers_the_country_over_no_country(self):
+        ids = [s['id'] for s in matching.rank(
+            THE_OFFICE, {'theoffice'}, None, 'US', 'The Office')]
+        self.assertEqual(ids[:2], [526, 57168])
+
+    def test_match_results_carry_guids_with_switches(self):
+        items, _ = self.match({'title': 'Firefly'},
+                              {'Firefly': [SHOW]})
+        self.assertEqual(items[0]['Guid'], [{'id': 'imdb://tt0303461'},
+                                            {'id': 'tvdb://78874'}])
+        with setting(guid_imdb=False):
+            items, _ = self.match({'title': 'Firefly'},
+                                  {'Firefly': [SHOW]})
+        self.assertEqual(items[0]['Guid'], [{'id': 'tvdb://78874'}])
+        with setting(guid_imdb=False, guid_tvdb=False):
+            items, _ = self.match({'title': 'Firefly'},
+                                  {'Firefly': [SHOW]})
+        self.assertNotIn('Guid', items[0])
+        # The show's own metadata too.
+        with setting(guid_tvdb=False):
+            show = self.client.get('/tvmaze/library/metadata/show-180'
+                                   ).get_json()['MediaContainer'][
+                                       'Metadata'][0]
+        self.assertEqual(show['Guid'], [{'id': 'imdb://tt0303461'}])
+
+    def test_bad_external_ids_are_left_out(self):
+        self.assertEqual(mapping.external_guids(
+            {'externals': {'imdb': 'nm0001', 'thetvdb': 'x'}}), [])
+
+    def test_automatic_matches_capped_and_paged_with_true_size(self):
+        many = [row(100 + n, 'Firefly', 2002, 'US') for n in range(5)]
+        with setting(max_results=3):
+            items, _ = self.match({'title': 'Firefly'}, {'Firefly': many})
+        self.assertEqual(len(items), 3)
+
+
+class HintCleanupTest(unittest.TestCase):
+    """Titles and years out of Plex's hints (TheTVDB-Provider's review)."""
+
+    def test_a_slash_in_a_title_is_not_a_path(self):
+        self.assertEqual(mapping.clean_title('Love/Hate'), 'Love/Hate')
+        self.assertEqual(mapping.clean_title('Dark/Web'), 'Dark/Web')
+        self.assertEqual(
+            mapping.clean_title('/tv/Firefly (2002)/Firefly S01E01.mkv'),
+            'Firefly')
+        self.assertEqual(mapping.clean_title('Season 1\\Firefly.mkv'),
+                         'Firefly')
+
+    def test_release_file_year_is_the_last_before_the_tags(self):
+        def year(name):
+            return mapping.hint_year({'filename': '/tv/x/' + name})
+        self.assertEqual(year('The.Expanse.2015.S01E01.1080p.mkv'), '2015')
+        self.assertEqual(year('2001.Nights.2023.S01E01.mkv'), '2023')
+        self.assertIsNone(year('1923.S01E01.mkv'))
+        self.assertEqual(year('Firefly.2002.S01E01.mkv'), '2002')
+
+    def test_identifier_problems(self):
+        from tvmaze_provider import app as app_mod
+        self.assertEqual(app_mod.identifier_problems(), [])
+        for bad in ('tvmaze', 'tv.plex.agents.custom.', 'tv.plex.agents.'
+                    'custom.tv maze'):
+            with setting(identifier=bad):
+                self.assertEqual(len(app_mod.identifier_problems()), 1, bad)
+
+
+class StoreTest(unittest.TestCase):
+    """The optional SQLite file (TVMAZE_CACHE_FILE) on its own."""
+
+    def setUp(self):
+        import shutil
+        import tempfile
+        from tvmaze_provider import cache_store
+        self.mod = cache_store
+        self.dir = tempfile.mkdtemp()
+        self.path = os.path.join(self.dir, 'cache.db')
+        self.stores = []
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def tearDown(self):
+        for store in self.stores:
+            store.close()
+
+    def store(self, path=None, **kwargs):
+        store = self.mod.Store(path or self.path, **kwargs)
+        self.stores.append(store)
+        return store
+
+    KEY = ('series/78874/episodes/default', (('page', 0),))
+
+    def test_put_then_get(self):
+        s = self.store()
+        self.assertTrue(s.enabled)
+        s.put('tvmaze', self.KEY, {'episodes': [{'id': 1}]})
+        s.put('tvmaze', ('theme', 'u'), 'https://x/1.mp3')
+        self.assertEqual(s.get('tvmaze', self.KEY, 60)[1],
+                         {'episodes': [{'id': 1}]})
+        self.assertEqual(s.get('tvmaze', ('theme', 'u'), 60)[1],
+                         'https://x/1.mp3')
+        self.assertIsNone(s.get('tvmaze', ('nothing',), 60))
+
+    def test_survives_a_restart_with_its_age(self):
+        s = self.store()
+        s.put('tvmaze', self.KEY, [1, 2], stored_at=time.time() - 100)
+        s.close()
+        again = self.store()
+        self.assertIsNone(again.get('tvmaze', self.KEY, 50))   # too old
+        stored_at, value = again.get('tvmaze', self.KEY, 200)
+        self.assertEqual(value, [1, 2])
+        self.assertLess(stored_at, time.time() - 99)
+
+    def test_negative_entries_kept(self):
+        s = self.store()
+        s.put('tvmaze', self.KEY, cache_core.NEGATIVE)
+        self.assertIs(s.get('tvmaze', self.KEY, 60)[1], cache_core.NEGATIVE)
+
+    def test_namespaces_kept_apart(self):
+        s = self.store()
+        s.put('tvmaze', ('k',), 'tvdb value')
+        s.put('fanart', ('k',), 'fanart value')
+        self.assertEqual(s.get('tvmaze', ('k',), 60)[1], 'tvdb value')
+        self.assertEqual(s.get('fanart', ('k',), 60)[1], 'fanart value')
+        s.clear('fanart')
+        self.assertIsNone(s.get('fanart', ('k',), 60))
+        self.assertEqual(s.get('tvmaze', ('k',), 60)[1], 'tvdb value')
+
+    def test_value_that_will_not_serialise_is_skipped(self):
+        s = self.store()
+        s.put('tvmaze', ('k',), object())
+        self.assertIsNone(s.get('tvmaze', ('k',), 60))
+        self.assertEqual(s.skipped, 1)
+        self.assertTrue(s.enabled)
+
+    @staticmethod
+    def noise(n, size=20000):
+        """Values that don't compress away, so sizes mean something."""
+        import random
+        rnd = random.Random(n)
+        return ''.join(rnd.choice('abcdefghijklmnop') for _ in range(size))
+
+    def test_size_cap_drops_oldest_and_gives_space_back(self):
+        s = self.store(max_bytes=200000)
+        for n in range(40):                 # ~12 KB each compressed
+            s.put('tvmaze', ('k', n), self.noise(n),
+                  stored_at=1000000000 + n)
+        stored = s._stored_bytes()
+        self.assertLessEqual(stored, 200000)
+        self.assertIsNotNone(s.get('tvmaze', ('k', 39), 10 ** 10))
+        self.assertIsNone(s.get('tvmaze', ('k', 0), 10 ** 10))
+        s._conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        # The file itself stays near the cap, not at its peak (~480 KB).
+        self.assertLess(os.path.getsize(self.path), 330000)
+
+    def test_entries_are_compressed(self):
+        s = self.store()
+        value = {'episodes': [{'id': n, 'name': 'Episode %d' % n,
+                               'overview': 'Same words again. ' * 10}
+                              for n in range(500)]}
+        s.put('tvmaze', ('k',), value)
+        plain = len(json.dumps(value))
+        packed = s._stored_bytes()
+        self.assertLess(packed * 10, plain)
+        self.assertEqual(s.get('tvmaze', ('k',), 60)[1], value)
+
+    def test_plain_text_entries_from_format_1_are_not_misread(self):
+        s = self.store()
+        s.put('tvmaze', ('k',), 1)
+        s._conn.execute("UPDATE entries SET value=?", ('{"plain": 1}',))
+        self.assertIsNone(s.get('tvmaze', ('k',), 60))
+
+    def test_startup_drops_what_no_ttl_could_use(self):
+        s = self.store()
+        s.put('tvmaze', ('old',), 1, stored_at=time.time() - 1000)
+        s.put('tvmaze', ('new',), 2)
+        s.close()
+        again = self.store(max_age=500)
+        self.assertEqual(again.rows(), 1)
+
+    def test_other_format_version_starts_over(self):
+        s = self.store()
+        s.put('tvmaze', ('k',), 1)
+        s._conn.execute("UPDATE meta SET value='1' WHERE name='format'")
+        s.close()
+        again = self.store()
+        self.assertTrue(again.enabled)
+        self.assertEqual(again.rows(), 0)
+        again.put('tvmaze', ('k',), 2)
+        self.assertEqual(again.get('tvmaze', ('k',), 60)[1], 2)
+        self.assertEqual(again._conn.execute('PRAGMA auto_vacuum')
+                         .fetchone()[0], 2)          # incremental
+
+    def test_damaged_file_is_set_aside(self):
+        with open(self.path, 'wb') as fh:
+            fh.write(b'this is not a database' * 100)
+        with self.assertLogs('tvmaze_provider.cache_store', 'WARNING'):
+            s = self.store()
+        self.assertTrue(s.enabled)
+        self.assertTrue(os.path.exists(self.path + '.bad'))
+        s.put('tvmaze', ('k',), 1)
+        self.assertEqual(s.get('tvmaze', ('k',), 60)[1], 1)
+
+    def test_unusable_path_means_memory_only(self):
+        blocker = os.path.join(self.dir, 'afile')
+        with open(blocker, 'w') as fh:
+            fh.write('x')
+        with self.assertLogs('tvmaze_provider.cache_store', 'WARNING'):
+            s = self.store(os.path.join(blocker, 'cache.db'))
+        self.assertFalse(s.enabled)
+        self.assertIn('cannot use', s.error)
+        s.put('tvmaze', ('k',), 1)            # no exception
+        self.assertIsNone(s.get('tvmaze', ('k',), 60))
+        self.assertFalse(s.stats()['enabled'])
+
+    @unittest.skipIf(os.name == 'nt' or os.geteuid() == 0,
+                     'folder permissions mean something only for non-root '
+                     'on Linux')
+    def test_read_only_folder_says_what_to_fix(self):
+        folder = os.path.join(self.dir, 'ro')
+        os.mkdir(folder)
+        os.chmod(folder, 0o555)
+        self.addCleanup(os.chmod, folder, 0o755)
+        with self.assertLogs('tvmaze_provider.cache_store', 'WARNING'):
+            s = self.store(os.path.join(folder, 'cache.db'))
+        self.assertFalse(s.enabled)
+        self.assertIn('is not writable by uid', s.error)
+
+    def test_failure_while_running_turns_it_off(self):
+        s = self.store()
+        s._conn.close()                     # anything SQLite might throw
+        with self.assertLogs('tvmaze_provider.cache_store', 'WARNING'):
+            s.put('tvmaze', ('k',), 1)
+        self.assertFalse(s.enabled)
+        self.assertIn('write failed', s.error)
+        self.assertIsNone(s.get('tvmaze', ('k',), 60))
+
+    def test_threads(self):
+        import threading
+        s = self.store()
+        errors = []
+
+        def work(t):
+            try:
+                for n in range(200):
+                    s.put('tvmaze', ('k', t, n), {'n': n})
+                    got = s.get('tvmaze', ('k', t, n), 60)
+                    if got is None or got[1] != {'n': n}:
+                        errors.append((t, n, got))
+            except Exception as exc:        # pragma: no cover
+                errors.append(exc)
+        threads = [threading.Thread(target=work, args=(t,))
+                   for t in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertTrue(s.enabled)
+        self.assertEqual(s.rows(), 1600)
+
+    def test_stats(self):
+        s = self.store()
+        s.put('tvmaze', ('k',), 1)
+        s.get('tvmaze', ('k',), 60)
+        stats = s.stats()
+        self.assertEqual((stats['enabled'], stats['entries'],
+                          stats['writes'], stats['diskHits']),
+                         (True, 1, 1, 1))
+        self.assertGreater(stats['bytes'], 0)
+        self.assertNotIn('error', stats)
+
+
+class CacheFileTest(StoreTest.__base__):
+    """The memory cache with the file behind it (TVMAZE_CACHE_FILE)."""
+
+    setUp = StoreTest.setUp
+    tearDown = StoreTest.tearDown
+    store = StoreTest.store
+
+    def cache(self, store):
+        return cache_core.Cache(max_entries=50, store=store)
+
+    def restart(self):
+        """What a container restart leaves: the file, nothing in memory."""
+        for s in self.stores:
+            s.close()
+        return self.cache(self.store())
+
+    def test_off_by_default(self):
+        from tvmaze_provider import cache_store, fanart
+        self.assertEqual(tvmaze.config.cache_file, '')
+        self.assertIsNone(tvmaze._cache.store)
+        self.assertIsNone(fanart._cache.store)
+        self.assertIsNone(cache_store.shared(tvmaze.config))
+
+    def test_one_shared_file_two_namespaces(self):
+        from tvmaze_provider import cache_store, fanart
+        self.assertEqual((tvmaze._cache.namespace, fanart._cache.namespace),
+                         ('tvmaze', 'fanart'))
+        cfg = mock.Mock(cache_file=self.path, cache_file_max_mb=3,
+                        cache_ttl=1, theme_cache_ttl=2, episode_cache_ttl=3,
+                        negative_cache_ttl=4, fanart_cache_ttl=5)
+        with mock.patch.dict(cache_store._shared, clear=True):
+            first = cache_store.shared(cfg)
+            self.stores.append(first)
+            self.assertIs(cache_store.shared(cfg), first)
+            self.assertEqual(first.max_age, 5)
+            self.assertEqual(first.max_bytes, 3 * 1024 * 1024)
+
+    def test_entry_survives_a_restart(self):
+        c = self.cache(self.store())
+        c.put(('series/78874', ()), {'name': 'Firefly'})
+        c = self.restart()
+        self.assertEqual(c.get(('series/78874', ()), 60), {'name': 'Firefly'})
+        self.assertEqual((c.hits, c.misses), (1, 0))
+        # Now in memory: the second read doesn't touch the file.
+        disk = self.stores[-1].disk_hits
+        self.assertEqual(c.get(('series/78874', ()), 60), {'name': 'Firefly'})
+        self.assertEqual(self.stores[-1].disk_hits, disk)
+
+    def test_restart_does_not_make_anything_younger(self):
+        s = self.store()
+        s.put('tvmaze', ('k',), 'v', stored_at=time.time() - 100)
+        c = self.restart()
+        self.assertIs(c.get(('k',), 50), cache_core.MISSING)
+        self.assertEqual(c.get(('k',), 200), 'v')
+        # Copied into memory with its first-stored time, not now.
+        self.assertLess(c._data[('k',)][0], time.time() - 99)
+        self.assertIs(c.get(('k',), 50), cache_core.MISSING)
+
+    def test_known_missing_survives_a_restart(self):
+        c = self.cache(self.store())
+        c.put(('series/1', ()), cache_core.NEGATIVE)
+        c = self.restart()
+        self.assertIs(c.get(('series/1', ()), 60), cache_core.NEGATIVE)
+        self.assertEqual(c.negative_hits, 1)
+
+    def test_clear_empties_the_file_too(self):
+        s = self.store()
+        s.put('fanart', ('tv/1',), {'x': 1})
+        c = self.cache(s)
+        c.put(('k',), 1)
+        c.clear()
+        self.assertIsNone(s.get('tvmaze', ('k',), 60))
+        self.assertIsNotNone(s.get('fanart', ('tv/1',), 60))
+
+    def test_file_failing_leaves_memory_working(self):
+        s = self.store()
+        c = self.cache(s)
+        s._conn.close()
+        with self.assertLogs('tvmaze_provider.cache_store', 'WARNING'):
+            c.put(('k',), 1)
+        self.assertFalse(s.enabled)
+        self.assertEqual(c.get(('k',), 60), 1)
+        self.assertIs(c.get(('other',), 60), cache_core.MISSING)
+
+    def test_client_skips_tvmaze_after_a_restart(self):
+        # Through the real get_json path: fetched once, then a restart,
+        # then served from the file with no call to TVmaze, which would
+        # otherwise spend the rate limit fetching it all again.
+        class Resp(object):
+            status_code = 200
+            headers = {}
+
+            def json(self):
+                return {'id': 180, 'name': 'Firefly'}
+        session = mock.Mock()
+        session.get.return_value = Resp()
+        with mock.patch.object(tvmaze, '_session', lambda: session), \
+                mock.patch.object(tvmaze, '_cache', self.cache(self.store())):
+            self.assertEqual(tvmaze.show(180)['name'], 'Firefly')
+            self.assertEqual(session.get.call_count, 1)
+            tvmaze._cache = self.restart()
+            self.assertEqual(tvmaze.show(180)['name'], 'Firefly')
+            self.assertEqual(session.get.call_count, 1)
+            self.assertEqual(tvmaze._cache.upstream_calls, 0)
+
+    def health(self, cache):
+        from tvmaze_provider import app as app_mod
+        with mock.patch.object(tvmaze, '_cache', cache):
+            with self.assertLogs('tvmaze_provider.app', 'INFO') as logs:
+                client = app_mod.create_app().test_client()
+            body = client.get('/health').get_json()
+        return body['cache']['file'], '\n'.join(logs.output)
+
+    def test_health_says_off_by_default(self):
+        info, logs = self.health(cache_core.Cache())
+        self.assertEqual(info, {'enabled': False})
+        self.assertNotIn('cache file', logs)
+        self.assertNotIn('TVMAZE_CACHE_FILE', logs)
+
+    def test_health_and_startup_with_the_file(self):
+        s = self.store()
+        s.put('tvmaze', ('k',), 1)
+        info, logs = self.health(self.cache(s))
+        self.assertTrue(info['enabled'])
+        self.assertEqual((info['entries'], info['path']), (1, s.path))
+        self.assertGreater(info['bytes'], 0)
+        self.assertIn('cache file %s: 1 entries' % s.path, logs)
+
+    def test_health_and_startup_say_why_it_is_off(self):
+        blocker = os.path.join(self.dir, 'afile')
+        with open(blocker, 'w') as fh:
+            fh.write('x')
+        with self.assertLogs('tvmaze_provider.cache_store', 'WARNING'):
+            s = self.store(os.path.join(blocker, 'cache.db'))
+        info, logs = self.health(self.cache(s))
+        self.assertFalse(info['enabled'])
+        self.assertIn('cannot use', info['error'])
+        self.assertIn('TVMAZE_CACHE_FILE is set but not in use', logs)
+
+    def test_windows_puts_a_plain_name_next_to_the_exe(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            'launcher', os.path.join(os.path.dirname(__file__), '..',
+                                     'windows', 'launcher.py'))
+        launcher = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(launcher)
+        exe = os.path.abspath(self.dir)
+        elsewhere = os.path.join(exe, 'other', 'c.db')
+        for value, want in (('tvmaze-cache.db',
+                             os.path.join(exe, 'tvmaze-cache.db')),
+                            (elsewhere, elsewhere), ('', '')):
+            with mock.patch.dict(os.environ, {'TVMAZE_CACHE_FILE': value}):
+                launcher.resolve_cache_file(exe)
+                self.assertEqual(os.environ['TVMAZE_CACHE_FILE'], want, value)
+        with mock.patch.dict(os.environ, clear=False):
+            os.environ.pop('TVMAZE_CACHE_FILE', None)
+            launcher.resolve_cache_file(exe)
+            self.assertNotIn('TVMAZE_CACHE_FILE', os.environ)
+        # The template the exe writes mentions the setting once.
+        template = os.path.join(self.dir, 'tvmaze-provider.env')
+        launcher.write_template(template)
+        with open(template, encoding='utf-8') as fh:
+            self.assertEqual(fh.read().count('#TVMAZE_CACHE_FILE='), 1)
 
 
 if __name__ == '__main__':

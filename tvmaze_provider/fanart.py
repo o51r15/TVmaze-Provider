@@ -27,6 +27,7 @@ import time
 import requests
 from flask import has_request_context, request
 
+from . import cache_store
 from .cache_core import Cache, MISSING, NEGATIVE
 from .config import config
 
@@ -44,7 +45,8 @@ SEASON = (
 )
 
 _session = requests.Session()
-_cache = Cache(max_entries=config.cache_max_entries)
+_cache = Cache(max_entries=config.cache_max_entries,
+               store=cache_store.shared(config), namespace='fanart')
 _down_until = [0.0]
 _down_lock = threading.Lock()
 
