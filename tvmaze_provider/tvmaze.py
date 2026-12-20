@@ -225,10 +225,33 @@ def _as_dict(data):
 
 # ------------------------------------------------------------------ endpoints
 
+# No show is named anything this long. TVmaze answers a query of a few
+# hundred characters with 414 (as of December 2026), and callers other
+# than Plex (a torrent indexer, say) send whole release names.
+MAX_QUERY = 200
+
+
+def search_text(query):
+    """The query as sent: cut to MAX_QUERY characters, at a word."""
+    text = (query or '').strip()
+    if len(text) <= MAX_QUERY:
+        return text
+    cut = text[:MAX_QUERY + 1].rsplit(None, 1)[0]
+    return (cut if cut and len(cut) <= MAX_QUERY else text[:MAX_QUERY]).strip()
+
+
 def search(query):
-    """-> [show, ...] best first (each with `_score`), or None on failure."""
-    data = get_json('search/shows', {'q': query})
+    """-> [show, ...] best first (each with `_score`), or None on failure.
+
+    A search TVmaze refused outright (a 4xx such as 400 or 414) is no
+    results, not a failure: asking again can't change the answer, and a
+    failure becomes a 503 that Plex and other callers retry."""
+    params = {'q': search_text(query)}
+    data = get_json('search/shows', params)
     if data is None:
+        if _cache.peek(('search/shows', tuple(sorted(params.items())))) \
+                is NEGATIVE:
+            return []
         return None
     out = []
     for row in data if isinstance(data, list) else []:

@@ -381,6 +381,27 @@ class ClientTest(unittest.TestCase):
         self.session(*[FakeResp(503)] * 3)
         self.assertIsNone(tvmaze.search('firefly'))
 
+    def test_search_tvmaze_refused_is_no_results_not_a_failure(self):
+        # A 414 (query too long) or 400 can't change on a retry; as a
+        # failure it became a 503 that callers retried for ever.
+        for status in (400, 414):
+            tvmaze.cache_clear()
+            sess = self.session(FakeResp(status))
+            self.assertEqual(tvmaze.search('firefly'), [])
+            self.assertEqual(sess.get.call_count, 1)
+
+    def test_long_search_is_cut_at_a_word(self):
+        sess = self.session(FakeResp(200, []))
+        long_name = ('Some Show 2019 S01 1080p WEB-DL DDP5.1 H.264 ' * 20)
+        tvmaze.search(long_name)
+        sent = sess.get.call_args[1]['params']['q']
+        self.assertLessEqual(len(sent), tvmaze.MAX_QUERY)
+        self.assertTrue(long_name.startswith(sent))
+        self.assertFalse(sent.endswith(' '))
+        self.assertTrue(long_name[len(sent)] == ' ', sent[-10:])
+        self.assertEqual(tvmaze.search_text('Firefly'), 'Firefly')
+        self.assertEqual(len(tvmaze.search_text('x' * 500)), tvmaze.MAX_QUERY)
+
     def test_pacer_limits_calls(self):
         pacer = tvmaze.Pacer()
         times = iter([0.0] * 3 + [0.0, 10.5, 10.5])
@@ -519,6 +540,13 @@ class ProviderTest(unittest.TestCase):
         self.assertIsInstance(season['Children'], dict)
         self.assertEqual(season['Children']['Metadata'][0]['title'],
                          'Serenity')
+
+    def test_season_match_with_a_garbage_index_is_no_season(self):
+        # It used to become season 0, the specials.
+        resp = self.client.post('/tvmaze/library/metadata/matches', json={
+            'type': 3, 'parentGuid': ID + '://show/show-180', 'index': 'x'})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()['MediaContainer']['size'], 0)
 
     def test_match_by_legacy_tvdb_guid(self):
         # The id a library carries over from TheTVDB is used when the show
@@ -1770,6 +1798,12 @@ class SureMatchTest(unittest.TestCase):
         items, _ = self.match({'title': 'Yellow Mirror', 'year': 2026,
                                'manual': 1}, answers)
         self.assertEqual(self.scores(items), [('show-305', 50)])
+
+    def test_match_body_that_is_not_an_object_is_400_not_500(self):
+        for body in ([1, 2], 'Firefly', 5):
+            resp = self.client.post('/tvmaze/library/metadata/matches',
+                                    json=body)
+            self.assertEqual(resp.status_code, 400, body)
 
     def test_year_a_year_off_ranks_ahead_of_same_name_years_away(self):
         # A folder says 2023 for a show that premiered in 2024; the 2005

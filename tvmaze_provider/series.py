@@ -998,7 +998,8 @@ def make_tv_provider(name, identifier, title):
             season_no = int(mapping.hint(hints, ('index', 'season',
                                                  'seasonNumber')) or 0)
         except (TypeError, ValueError):
-            season_no = 0
+            # Not a number: no season, rather than the specials.
+            return box([])
 
         show = tvmaze.show(show_id)
         if not show:
@@ -1047,6 +1048,10 @@ def make_tv_provider(name, identifier, title):
     @bp.route('/library/metadata/matches', methods=['POST'])
     def matches():
         hints = request.get_json(silent=True) or {}
+        if not isinstance(hints, dict):
+            # A JSON list or a bare value: nothing Plex sends.
+            return jsonify({'error': 'match hints must be a JSON object'}), \
+                400
         if not hints:
             hints = request.form.to_dict() or request.args.to_dict()
         log.debug('[%s] match hints: %s', name, hints)
