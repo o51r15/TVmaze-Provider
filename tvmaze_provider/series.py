@@ -521,8 +521,13 @@ def with_people(rows):
     uncached ones are fetched for up to TVMAZE_EPISODE_PEOPLE_BUDGET
     seconds per request, and the rest go out without people this time and
     fill in on later refreshes as the cache warms.
+
+    A client that has no use for them says episodePeople=0 and doesn't
+    wait. Plex never sends it. A mirror reading a 12,000-episode soap
+    spent 30 seconds a page here on people it then threw away.
     """
-    if not config.episode_people:
+    if not config.episode_people or \
+            request.args.get('episodePeople', '').lower() in ('0', 'false'):
         return rows
     deadline = time.monotonic() + max(0, config.episode_people_budget)
     out, skipped = [], 0

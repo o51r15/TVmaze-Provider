@@ -785,6 +785,26 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual(rich[0]['Role'][0]['tag'], 'Mark Sheppard')
         self.assertEqual(len(calls), len(rich))
 
+    def test_a_client_can_leave_episode_people_out(self):
+        calls = []
+
+        def counted(eid):
+            calls.append(eid)
+            return dict(EP_BY_ID[int(eid)], _embedded=dict(GUESTS))
+
+        for path in ('/library/metadata/season-180-aired-1/children',
+                     '/library/metadata/show-180/grandchildren'):
+            tvmaze.cache_clear()
+            with mock.patch.object(tvmaze, 'episode', counted):
+                plain = self.items(path + '?episodePeople=0')
+                self.assertEqual(calls, [])
+                rich = self.items(path + '?episodePeople=1')
+            self.assertNotIn('Role', plain[0])
+            self.assertIn('Role', rich[0])
+            self.assertEqual([i['ratingKey'] for i in plain],
+                             [i['ratingKey'] for i in rich])
+            calls.clear()
+
     def test_episode_people_stop_at_the_time_limit(self):
         # TVmaze allows about two calls a second, so a long season can't
         # fetch every episode's people inside the ~90 s Plex waits.
