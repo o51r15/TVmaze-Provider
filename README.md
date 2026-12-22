@@ -215,6 +215,8 @@ Outside this repo: Plex's [metadata providers API](https://developer.plex.tv/pms
 
 - [TheTVDB-Provider](https://github.com/o51r15/TheTVDB-Provider) is the same kind of provider for TheTVDB. It needs your own TheTVDB API key, and it has the absolute order this one can't offer.
 
+More tools for Plex, Sonarr, Radarr and home servers are on [projects.sickbot.org](https://projects.sickbot.org/).
+
 ## Contributing
 
 Bug reports are the most useful thing you can send. [CONTRIBUTING.md](CONTRIBUTING.md) covers what to put in an issue and how to run the tests. [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) applies here. Wrong titles, missing episodes and alternate lists are fixed on [TVmaze](https://www.tvmaze.com/) itself, which anyone can edit.
