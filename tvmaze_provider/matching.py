@@ -86,11 +86,28 @@ def spellings(text):
             LEADING_ARTICLE_RE.sub('', anded)}
 
 
+# A German specialty: "ä", "ö", "ü" may be written "ae", "oe", "ue" (and
+# "ß" as "ss", which casefold() already does). It is still the accepted
+# spelling wherever the letters are unavailable, which for a long time
+# included file and folder names, so "Loewenzahn" is TVmaze's
+# "Löwenzahn". comparable() drops accents ("Lowenzahn"), so a name with
+# umlauts gets both forms. From TheTVDB-Provider 1.4.5 (#23); TVmaze's
+# search already finds the show either way, so only the comparison is
+# needed here.
+UMLAUT_FOLD = str.maketrans({'ä': 'ae', 'ö': 'oe', 'ü': 'ue',
+                             'Ä': 'Ae', 'Ö': 'Oe', 'Ü': 'Ue'})
+
+
 def _written_forms(text):
     """A name and its tag-less form, without the article and "&"
-    spellings."""
+    spellings, each also with its umlauts written out."""
     bare = strip_known(text)[0]
-    forms = {comparable(text), comparable(bare)}
+    forms = set()
+    for name in (text, bare):
+        forms.add(comparable(name))
+        written = unicodedata.normalize('NFC', mapping.text_of(name))
+        if written.translate(UMLAUT_FOLD) != written:
+            forms.add(comparable(written.translate(UMLAUT_FOLD)))
     forms.discard('')
     return forms
 

@@ -436,6 +436,13 @@ class ProviderTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.stub.stop()
 
+    def setUp(self):
+        # These are about each episode's own people; the main cast on
+        # every episode has its own tests (MainCastTest).
+        off = mock.patch.object(config, 'episode_main_cast', False)
+        off.start()
+        self.addCleanup(off.stop)
+
     def get(self, path, status=200):
         resp = self.client.get('/tvmaze' + path)
         self.assertEqual(resp.status_code, status, resp.get_json())
@@ -841,6 +848,62 @@ class ProviderTest(unittest.TestCase):
         self.assertNotIn('Role', items[0])
 
 
+class MainCastTest(unittest.TestCase):
+    """The show's main cast on every episode, before its guest stars, as
+    Plex's own TV agent lists them (TVMAZE_EPISODE_MAIN_CAST, from
+    TheTVDB-Provider)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.stub = stub_client()
+        cls.stub.start()
+        from tvmaze_provider import app as app_mod
+        cls.client = app_mod.create_app().test_client()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.stub.stop()
+
+    get = ProviderTest.get
+    items = ProviderTest.items
+
+    def roles(self, item):
+        return [(r['tag'], r.get('role'), r['order'])
+                for r in item.get('Role', [])]
+
+    def test_on_by_default(self):
+        self.assertIs(config_mod.Config.episode_main_cast, True)
+
+    def test_regulars_first_then_guests(self):
+        ep = self.items('/library/metadata/ep-13005-aired')[0]
+        self.assertEqual(self.roles(ep), [('Nathan Fillion', 'Mal', 1),
+                                          ('Mark Sheppard', 'Badger', 2)])
+
+    def test_episodes_without_their_own_people_still_get_the_regulars(self):
+        with setting(episode_people=False):
+            eps = self.items('/library/metadata/season-180-aired-1/children')
+        self.assertTrue(eps)
+        for ep in eps:
+            self.assertEqual(self.roles(ep), [('Nathan Fillion', 'Mal', 1)])
+
+    def test_switched_off_gives_guests_only(self):
+        with setting(episode_main_cast=False):
+            ep = self.items('/library/metadata/ep-13005-aired')[0]
+        self.assertEqual(self.roles(ep), [('Mark Sheppard', 'Badger', 1)])
+
+    def test_guests_keep_their_place_under_the_cast_cap(self):
+        # A soap has more regulars than TVMAZE_MAX_CAST; the episode's
+        # guests are what is particular to it.
+        with setting(max_cast=1):
+            ep = self.items('/library/metadata/ep-13005-aired')[0]
+        self.assertEqual(self.roles(ep), [('Mark Sheppard', 'Badger', 1)])
+
+    def test_no_cast_at_all_when_cast_is_off(self):
+        with setting(include_cast=False):
+            ep = self.items('/library/metadata/ep-13005-aired')[0]
+        self.assertNotIn('Role', ep)
+
+
 class ThemeTest(unittest.TestCase):
     def setUp(self):
         tvmaze.cache_clear()
@@ -849,14 +912,22 @@ class ThemeTest(unittest.TestCase):
                                     return_value=self.sess)
         patcher.start()
         self.addCleanup(patcher.stop)
-        # Off by default since 1.2.1; these are about the checks.
-        on = mock.patch.object(config, 'theme_music', True)
-        on.start()
-        self.addCleanup(on.stop)
+        # These are about the plain checks, which only run against a
+        # theme host other than Plex's (see
+        # test_plain_checks_only_for_another_theme_host).
+        for name, value in (('theme_music', True),
+                            ('theme_base', 'https://themes.example')):
+            on = mock.patch.object(config, name, value)
+            on.start()
+            self.addCleanup(on.stop)
 
-    def test_off_by_default(self):
-        # tvthemes.plexapp.com answers a Cloudflare block page (1.2.1).
-        self.assertIs(config_mod.Config.theme_music, False)
+    def test_plain_checks_only_for_another_theme_host(self):
+        # tvthemes.plexapp.com answers a Cloudflare block page (1.2.1), so
+        # Plex's own library comes through PLEX_TOKEN (enrich.theme) and
+        # is never checked plainly. On by default again from 1.3.0.
+        self.assertIs(config_mod.Config.theme_music, True)
+        with setting(theme_base='https://tvthemes.plexapp.com'):
+            self.assertIsNone(tvmaze.theme_url(78874))
         with setting(theme_music=False):
             self.assertIsNone(tvmaze.theme_url(78874))
         self.sess.head.assert_not_called()
@@ -880,7 +951,7 @@ class ThemeTest(unittest.TestCase):
         with self.assertLogs('tvmaze_provider.tvmaze', 'WARNING'):
             self.assertIsNone(tvmaze.theme_url(78874))
         # Not remembered as "this show has a theme".
-        self.assertNotIn(('theme', 'https://tvthemes.plexapp.com/78874.mp3'),
+        self.assertNotIn(('theme', 'https://themes.example/78874.mp3'),
                          tvmaze._cache._data)
 
     def test_checks_resume_after_the_pause(self):
@@ -891,11 +962,11 @@ class ThemeTest(unittest.TestCase):
         self.sess.head.return_value = FakeResp(
             200, headers={'Content-Type': 'audio/mpeg'})
         self.assertEqual(tvmaze.theme_url(78874),
-                         'https://tvthemes.plexapp.com/78874.mp3')
+                         'https://themes.example/78874.mp3')
 
     def test_found_is_remembered(self):
         self.sess.head.return_value = FakeResp(200)
-        url = 'https://tvthemes.plexapp.com/78874.mp3'
+        url = 'https://themes.example/78874.mp3'
         self.assertEqual(tvmaze.theme_url(78874), url)
         self.assertEqual(tvmaze.theme_url(78874), url)
         self.assertEqual(self.sess.head.call_count, 1)
@@ -1818,6 +1889,31 @@ class SureMatchTest(unittest.TestCase):
         items, _ = self.match({'title': 'Yellow Mirror', 'year': 2026,
                                'manual': 1}, answers)
         self.assertEqual(self.scores(items), [('show-305', 50)])
+
+    def test_a_written_out_umlaut_is_the_same_name(self):
+        # German allows "ae", "oe", "ue" for the umlauts, and file names
+        # from ASCII-only days are written that way. TVmaze's search finds
+        # the show, but the name compared as different, so it scored as a
+        # guess and stayed unmatched (TheTVDB-Provider #23).
+        answers = {'Loewenzahn': [row(23246, 'Löwenzahn', 1981, 'DE')],
+                   'Tuerkisch fuer Anfaenger': [
+                       row(7804, 'Türkisch für Anfänger', 2006, 'DE')],
+                   'Grossstadtrevier': [
+                       row(3, 'Großstadtrevier', 1986, 'DE')]}
+        for title, want in (('Loewenzahn', 'show-23246'),
+                            ('Tuerkisch fuer Anfaenger', 'show-7804'),
+                            ('Grossstadtrevier', 'show-3')):
+            items, _ = self.match({'title': title}, answers)
+            self.assertEqual(self.scores(items), [(want, 100)], title)
+
+    def test_umlauts_dropped_or_written_out_both_match(self):
+        for title in ('Löwenzahn', 'Lowenzahn', 'Loewenzahn', 'LOEWENZAHN'):
+            self.assertTrue(matching.has_name(
+                {'name': 'Löwenzahn'}, matching.name_forms(title)), title)
+        # A name without umlauts compares as before.
+        self.assertEqual(matching.name_forms('Blue Bloods'), {'bluebloods'})
+        self.assertTrue(matching.has_name({'name': 'Blue Bloods'},
+                                          matching.name_forms('Blue Bloods')))
 
     def test_match_body_that_is_not_an_object_is_400_not_500(self):
         for body in ([1, 2], 'Firefly', 5):

@@ -37,6 +37,29 @@ def _str(name, default=''):
     return default if val is None else val
 
 
+def _bool_renamed(name, old_name, default=False):
+    """A switch under its current name, else the name it had before."""
+    if os.environ.get(name) is not None:
+        return _bool(name, default)
+    return _bool(old_name, default)
+
+
+FALLBACK_SOURCES = ('tmdb', 'plex')
+
+
+def _fallback_order(raw):
+    """TVMAZE_FALLBACK as a list of sources, in order, no repeats. Unset:
+    TMDB then Plex. "off" (or anything unknown) gives none."""
+    if raw is None:
+        return list(FALLBACK_SOURCES)
+    out = []
+    for name in raw.replace(';', ',').split(','):
+        name = name.strip().lower()
+        if name in FALLBACK_SOURCES and name not in out:
+            out.append(name)
+    return out
+
+
 def _int(name, default):
     """An int setting that falls back instead of killing the process."""
     raw = os.environ.get(name)
@@ -118,12 +141,20 @@ class Config(object):
     # gets them. Set false to save the calls.
     episode_people = _bool('TVMAZE_EPISODE_PEOPLE', True)
     episode_people_budget = _int('TVMAZE_EPISODE_PEOPLE_BUDGET', 30)
-    # Theme music from Plex's own theme library, keyed by the TheTVDB id
-    # TVmaze has for most shows. Each show is checked at most once a week.
-    # Off by default: as of December 2026 tvthemes.plexapp.com answers
-    # every request with a Cloudflare block page (as TheTVDB-Provider
-    # 1.3.1 found), so the checks only cost time.
-    theme_music = _bool('TVMAZE_THEME_MUSIC', False)
+    # Each episode also lists the show's main cast (TVmaze's cast list,
+    # guest stars are separate) before its guest stars, as Plex's own TV
+    # agent does. No extra calls: the show's cast is fetched for the show
+    # anyway. Set false for guest stars only.
+    episode_main_cast = _bool('TVMAZE_EPISODE_MAIN_CAST', True)
+    # Theme music from Plex's own theme library, for shows TVmaze has a
+    # TheTVDB id for. Since December 2026 tvthemes.plexapp.com refuses
+    # plain requests, but Plex's metadata service hands out a signed link
+    # to the same file for each show, so with PLEX_TOKEN set the theme
+    # comes that way (see enrich.py). Without a token there is nothing to
+    # fetch. PLEX_THEME_MUSIC; TVMAZE_THEME_MUSIC, its old name, still
+    # works. From TheTVDB-Provider (in its :dev, for 1.5.0).
+    theme_music = _bool_renamed('PLEX_THEME_MUSIC', 'TVMAZE_THEME_MUSIC',
+                                True)
     theme_base = _str('TVMAZE_THEME_BASE', 'https://tvthemes.plexapp.com')
     theme_cache_ttl = _int('TVMAZE_THEME_CACHE_TTL', 604800)
     max_cast = _int('TVMAZE_MAX_CAST', 40)
@@ -150,6 +181,37 @@ class Config(object):
     fanart_max_per_type = _int('FANART_MAX_PER_TYPE', 20)
     fanart_cache_ttl = _int('FANART_CACHE_TTL', 86400)
     fanart_timeout = _int('FANART_TIMEOUT', 10)
+
+    # --- Plex and TMDB (from TheTVDB-Provider 1.4.0 and its :dev) ---
+    # What TVmaze doesn't have, from two sources that do. Each setting is
+    # named for its source, which needs its own key: PLEX_ ones need
+    # PLEX_TOKEN, TMDB_ ones TMDB_API_KEY. Without the key the setting
+    # does nothing, so nothing changes until a key is set.
+    #
+    # A Plex account token, for Plex's own metadata service (see
+    # plexmeta.py): theme songs, ratings and the Fix Match fallback.
+    plex_token = _str('PLEX_TOKEN', '').strip().strip('"\'')
+    plex_base = _str('PLEX_METADATA_BASE',
+                     'https://metadata.provider.plex.tv')
+    # TMDB's v3 API Key or v4 API Read Access Token (see tmdbmeta.py):
+    # ratings, taglines and the Fix Match fallback. TVmaze has no TMDB
+    # ids, so shows are found on TMDB by their TheTVDB or IMDb id.
+    tmdb_key = _str('TMDB_API_KEY', '').strip().strip('"\'')
+    tmdb_base = _str('TMDB_API_BASE', 'https://api.themoviedb.org/3')
+    # Fix Match lists results from these when TVmaze has nothing sure, in
+    # this order: "tmdb,plex" (the default), "plex,tmdb", "plex", "tmdb"
+    # or "off". Never in an automatic match. A source without its key is
+    # skipped.
+    fallback_order = _fallback_order(os.environ.get('TVMAZE_FALLBACK'))
+    # Ratings: PLEX_RATINGS, the IMDb, Rotten Tomatoes and TMDB ratings
+    # Plex's own agents show; TMDB_RATINGS, TMDB's own rating for shows
+    # Plex has none for, and for each episode in aired order.
+    plex_ratings = _bool('PLEX_RATINGS', True)
+    tmdb_ratings = _bool('TMDB_RATINGS', True)
+    rating_sources = [name for name, on in (('plex', plex_ratings),
+                                            ('tmdb', tmdb_ratings)) if on]
+    # A tagline for shows, from TMDB.
+    tmdb_taglines = _bool('TMDB_TAGLINES', True)
 
     # --- service ---
     log_level = _str('TVMAZE_LOG_LEVEL', 'INFO')

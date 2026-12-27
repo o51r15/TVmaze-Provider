@@ -342,6 +342,7 @@ def episode(episode_id):
 # answers every request with a Cloudflare block page), it is left alone
 # for a while instead of being asked again for every show.
 _theme_down = {'until': 0.0, 'warned': None}
+PLEX_THEMES_HOST = 'tvthemes.plexapp.com'
 
 
 def episode_missing(episode_id):
@@ -378,6 +379,11 @@ def theme_url(tvdb_id):
     so a refresh doesn't wait on one refused request per show.
     """
     if not config.theme_music or not tvdb_id:
+        return None
+    # Plex's own library refuses plain requests (December 2026); its
+    # themes come through PLEX_TOKEN instead (enrich.theme). Checking it
+    # here would only cost one refused request per show and a warning.
+    if PLEX_THEMES_HOST in config.theme_base.lower():
         return None
     url = '%s/%s.mp3' % (config.theme_base.rstrip('/'), tvdb_id)
     key = ('theme', url)

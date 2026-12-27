@@ -496,10 +496,28 @@ def episode_to_item(row, identifier, order, show_id, show_name=''):
     # them: always on a single-episode request, and in lists with
     # TVMAZE_EPISODE_PEOPLE on.
     guests = ep.get('_embedded') or {}
-    if guests.get('guestcast') or guests.get('guestcrew'):
-        item.update(mapping.people_by_job(guests.get('guestcast'),
+    # The show's main cast first, as Plex's own TV agent lists it on every
+    # episode (TVMAZE_EPISODE_MAIN_CAST; from TheTVDB-Provider). TVmaze's
+    # show cast is the regulars; guests are the episode's own. One person
+    # in both is listed once, with both characters. Guest stars are what
+    # is particular to the episode, so under TVMAZE_MAX_CAST the regulars
+    # get only the room the guests leave (a soap has more regulars than
+    # the cap).
+    visiting = [r for r in guests.get('guestcast') or []
+                if isinstance(r, dict)]
+    regulars = main_cast(show_id)[:max(0, config.max_cast - len(visiting))]
+    if regulars or visiting or guests.get('guestcrew'):
+        item.update(mapping.people_by_job(regulars + visiting,
                                           guests.get('guestcrew')))
     return item
+
+
+def main_cast(show_id):
+    """The show's cast rows, for listing on each episode, or []. Cached
+    with the show, so a season of episodes costs one call at most."""
+    if not (config.episode_main_cast and config.include_cast and show_id):
+        return []
+    return [r for r in tvmaze.cast(show_id) or [] if isinstance(r, dict)]
 
 
 def with_people(rows):
