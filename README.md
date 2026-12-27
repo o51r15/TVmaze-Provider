@@ -38,8 +38,11 @@ TVmaze has no absolute order. If you need absolute numbering for anime, this isn
 - Each show's IMDb and TheTVDB ids in its Guid list, which Seerr, Kometa and Tautulli read
 - An episode order set by another provider carries over: aired stays aired, and a TheTVDB DVD order picks the show's TVmaze DVD release list if it has one
 - Specials in season 0, in air-date order. Recaps and previews, which TVmaze marks as insignificant, are left out unless you ask for them
-- Theme music from Plex's own theme library, for any show TVmaze has a TheTVDB id for. Off by default since 1.2.1, because the theme library currently refuses outside requests (see `TVMAZE_THEME_MUSIC`)
-- Cast, plus crew under their own headings: creators and writers under Writer, directors under Director, executive producers and producers under Producer. The network and its country fill Plex's Network and Country
+- A German title with its umlauts written out ("Loewenzahn") matches TVmaze's "Löwenzahn"
+- With a [Plex token](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/) (`PLEX_TOKEN`): the show's theme song from Plex's own theme library, and the IMDb, Rotten Tomatoes and TMDB ratings Plex's own TV agent shows. Plex's theme library refuses plain requests, so without a token there are no themes
+- With a TMDB key (`TMDB_API_KEY`): a tagline for each show, and TMDB's rating for shows Plex has no ratings for and for each episode in aired order
+- Fix Match can list results from TMDB and Plex when TVmaze has nothing sure for a title, and a show matched to one is served from there, seasons and episodes too. Only in Fix Match, never automatically, and only with their keys set ([Fix Match fallback](https://github.com/o51r15/TVmaze-Provider/wiki/Configuration#fix-match-fallback))
+- Cast, plus crew under their own headings: creators and writers under Writer, directors under Director, executive producers and producers under Producer. The network and its country fill Plex's Network and Country. Each episode lists the show's main cast before its guest stars, as Plex's own TV agent does
 - Season posters, summaries and premiere dates, and a season's own name where it has one ("Book One: Water"). With a fanart.tv key, fanart.tv's season posters are added after TVmaze's
 - Each episode's guest stars, writers and directors. That costs one TVmaze call per episode, so each request spends at most 30 seconds fetching them and the rest fill in on later refreshes (`TVMAZE_EPISODE_PEOPLE`, `TVMAZE_EPISODE_PEOPLE_BUDGET`)
 - Optional fanart.tv artwork. With a free fanart.tv API key, fanart.tv's posters, backgrounds, logos and square art are added to TVmaze's, and Plex lists them under the show's **Edit → Poster / Background / Logo / Square Art**. TVmaze's own poster stays the default. Without a key you get TVmaze's posters and backgrounds only; TVmaze has nothing usable as a logo or square art. Banners aren't sent, since Plex drops them
@@ -117,6 +120,8 @@ Specials work the same way. TVmaze doesn't number them, so the provider numbers 
 
 A refresh doesn't re-match. Items that failed to match stay unmatched until a new scan or a manual Fix Match, so Fix Match one show to check things before doing a whole library. Plex also stores each show's list of orders and its artwork, so changes to either only show up after a Refresh Metadata on that show.
 
+For theme songs and ratings, set `PLEX_TOKEN` (and `TMDB_API_KEY` for taglines). Plex's theme library only hands out its themes through Plex's metadata service, which needs a token. A show TVmaze doesn't have can then be matched from TMDB or Plex in Fix Match; it shows up there marked "[From TMDB]" or "[From Plex]".
+
 For fanart.tv artwork, set `FANART_API_KEY` here rather than adding a separate fanart.tv provider to the agent. Plex builds the Edit → Poster, Background, Logo and Square Art lists from the primary provider only, so art from an additional provider can't be picked there.
 
 If the Episode ordering menu lists another provider's orders, that's Plex, not the provider. A combined agent takes the menu from its first provider only, so put TVmaze first. And a show that's in two libraries shares one menu between them, taken from the first copy. [Troubleshooting](https://github.com/o51r15/TVmaze-Provider/wiki/Troubleshooting#the-episode-ordering-menu-shows-another-providers-orders) has the details.
@@ -163,7 +168,13 @@ Everything is an environment variable, and none of them are required.
 | `TVMAZE_EPISODE_PEOPLE` | `true` | Guest stars, writers and directors on every episode of a show refresh. One TVmaze call per episode, at most `TVMAZE_EPISODE_PEOPLE_BUDGET` (30) seconds per request |
 | `TVMAZE_GUID_IMDB`, `TVMAZE_GUID_TVDB` | `true` | The show's IMDb and TheTVDB ids in its Guid list |
 | `TVMAZE_CACHE_FILE` | | A file to keep the cache in as well, such as `/data/cache.db`. Off unless set |
-| `TVMAZE_THEME_MUSIC` | `false` | Theme music from Plex's theme library. As of December 2026 it answers every request with a Cloudflare block page, so it's off; turn it on if that changes |
+| `PLEX_TOKEN` | | Optional. A Plex token, for theme songs, Plex's ratings and Plex results in Fix Match |
+| `TMDB_API_KEY` | | Optional. A TMDB API key or read access token, for taglines, TMDB's ratings and TMDB results in Fix Match |
+| `PLEX_THEME_MUSIC` | `true` | The show's theme song from Plex's theme library. Needs `PLEX_TOKEN`. `TVMAZE_THEME_MUSIC`, its old name, still works |
+| `PLEX_RATINGS`, `TMDB_RATINGS` | `true` | Ratings from Plex's agents, else TMDB's. Each needs its key |
+| `TMDB_TAGLINES` | `true` | A tagline for each show. Needs `TMDB_API_KEY` |
+| `TVMAZE_FALLBACK` | `tmdb,plex` | Where Fix Match looks when TVmaze has nothing sure, in order. `off` for nowhere |
+| `TVMAZE_EPISODE_MAIN_CAST` | `true` | The show's main cast on every episode, before its guest stars |
 | `TVMAZE_MATCH_BY_ID_HINT` | `true` | Use `{tvmaze-…}`, `{tvdb-…}` and `{imdb-…}` hints and other agents' guids |
 | `TVMAZE_RATE_LIMIT` | `20` | Calls allowed per `TVMAZE_RATE_WINDOW` seconds (default 10) |
 
@@ -193,7 +204,7 @@ Images are built for `linux/amd64` and `linux/arm64`, so the same tag works on a
 python3 tests/test_provider.py
 ```
 
-TVmaze, fanart.tv and Plex's theme library are stubbed, so the tests run offline and need no keys. They cover matching (every id and guid form, scores and sure-only automatic matches, ids left on an item, and same-named shows using TVmaze's real answers), episode orders and specials, cast and crew, the rate limiter, the cache and its optional file, fanart.tv art, and the repair script.
+TVmaze, fanart.tv, Plex and TMDB are stubbed, so the tests run offline and need no keys. They cover matching (every id and guid form, scores and sure-only automatic matches, ids left on an item, and same-named shows using TVmaze's real answers), episode orders and specials, cast and crew, the rate limiter, the cache and its optional file, fanart.tv art, ratings, taglines and themes from Plex and TMDB, the Fix Match fallback, and the repair script.
 
 ## Documentation
 

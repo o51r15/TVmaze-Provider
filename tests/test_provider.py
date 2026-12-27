@@ -2415,5 +2415,462 @@ class CacheFileTest(StoreTest.__base__):
             self.assertEqual(fh.read().count('#TVMAZE_CACHE_FILE='), 1)
 
 
+# ------------------------------------------------- Plex and TMDB (1.3.0)
+
+class Resp(object):
+    def __init__(self, status, body=None):
+        self.status_code, self.body = status, body
+
+    def json(self):
+        return self.body
+
+
+class FakeHttp(object):
+    """A requests.Session stand-in answering from a test's methods, and
+    keeping every call (method, url, params or json, headers)."""
+
+    def __init__(self, test, name):
+        self.test, self.name = test, name
+
+    def get(self, url, params=None, headers=None, timeout=None):
+        self.test.calls.append((self.name, 'GET', url, dict(params or {}),
+                                dict(headers or {})))
+        return getattr(self.test, self.name + '_get')(url, params or {})
+
+    def post(self, url, params=None, json=None, headers=None, timeout=None):
+        self.test.calls.append((self.name, 'POST', url, dict(json or {}),
+                                dict(headers or {})))
+        return getattr(self.test, self.name + '_post')(json or {})
+
+
+PLEX_SHOW_KEY = '5d9c086c7d06d9001ffd27aa'
+PLEX_SEASON_KEY = '5d9c09de08fddd001f2afb4c'
+PLEX_EP_KEY = '5d9c127e4eefaa001f6449c2'
+ID = 'tv.plex.agents.custom.tvmaze'
+
+
+def plex_show(title='Yellow Mirror', year=2026, guids=None):
+    return {'ratingKey': PLEX_SHOW_KEY, 'type': 'show',
+            'key': '/library/metadata/%s/children' % PLEX_SHOW_KEY,
+            'guid': 'plex://show/%s' % PLEX_SHOW_KEY, 'title': title,
+            'year': year, 'summary': 'A show.',
+            'Guid': guids if guids is not None else [{'id': 'tmdb://9001'}],
+            'Similar': [{'tag': 'x'}], 'userState': True}
+
+
+# TMDB's answers for a show TVmaze doesn't have, trimmed.
+TMDB_SHOW = {
+    'id': 9001, 'name': 'Yellow Mirror', 'original_name': 'Yellow Mirror',
+    'first_air_date': '2026-03-01', 'overview': 'Stories.',
+    'tagline': 'Look closer.', 'vote_average': 7.84, 'vote_count': 12,
+    'networks': [{'name': 'Channel 9'}], 'genres': [{'name': 'Drama'}],
+    'origin_country': ['GB'], 'episode_run_time': [45],
+    'external_ids': {'imdb_id': 'tt9000001', 'tvdb_id': 400001},
+    'content_ratings': {'results': [{'iso_3166_1': 'US', 'rating': 'TV-MA'},
+                                    {'iso_3166_1': 'GB', 'rating': '15'}]},
+    'aggregate_credits': {'cast': [{'name': 'Ann Actor', 'roles': [
+        {'character': 'Ada'}]}]},
+    'credits': {'crew': [{'name': 'Wes Writer', 'job': 'Writer'}]},
+    'poster_path': '/p.jpg', 'backdrop_path': '/b.jpg',
+    'images': {'posters': [{'file_path': '/p.jpg'}],
+               'backdrops': [{'file_path': '/b.jpg'}], 'logos': []},
+    'seasons': [{'season_number': 1, 'name': 'Season 1',
+                 'episode_count': 2, 'air_date': '2026-03-01'}],
+}
+TMDB_SEASON = {'name': 'Season 1', 'episodes': [
+    {'episode_number': 1, 'name': 'Pilot', 'air_date': '2026-03-01',
+     'vote_average': 8.1, 'vote_count': 5,
+     'guest_stars': [{'name': 'Gus Guest', 'character': 'Mo'}]},
+    {'episode_number': 2, 'name': 'Two', 'air_date': '2026-03-08',
+     'vote_average': 0, 'vote_count': 0}]}
+# Firefly on TMDB: its tagline, rating, and an episode's.
+TMDB_FIREFLY = {'id': 1437, 'name': 'Firefly', 'tagline': 'Shiny.',
+                'vote_average': 8.3, 'vote_count': 2000}
+TMDB_FIREFLY_S1 = {'episodes': [
+    {'episode_number': 1, 'air_date': '2002-10-01', 'vote_average': 7.6,
+     'vote_count': 40},
+    {'episode_number': 11, 'air_date': '2002-12-21', 'vote_average': 8.9,
+     'vote_count': 40}]}
+
+
+class SourcesTest(unittest.TestCase):
+    """Plex's and TMDB's sessions faked; TVmaze stubbed with Firefly."""
+
+    def setUp(self):
+        from tvmaze_provider import app as app_mod, enrich, plexmeta, \
+            tmdbmeta
+        self.enrich, self.plexmeta, self.tmdbmeta = enrich, plexmeta, tmdbmeta
+        self.calls = []
+        self.tvmaze_rows = []
+        for cache in (enrich, tmdbmeta):
+            cache._cache.clear()
+        stub = stub_client(search=lambda q: [dict(r) for r in
+                                             self.tvmaze_rows])
+        patches = [
+            stub,
+            mock.patch.object(plexmeta, '_session', FakeHttp(self, 'plex')),
+            mock.patch.object(tmdbmeta, '_session', FakeHttp(self, 'tmdb')),
+            mock.patch.multiple(config, plex_token='tok', tmdb_key='key',
+                                fallback_order=['tmdb', 'plex'],
+                                rating_sources=['plex', 'tmdb'],
+                                episode_main_cast=False),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        plexmeta._warned.clear()
+        tmdbmeta._warned.clear()
+        self.client = app_mod.create_app().test_client()
+
+    # Plex's service, as far as these tests need it.
+    plex_records = {}
+
+    def plex_post(self, body):
+        if body.get('guid') in self.plex_records:
+            return Resp(200, {'MediaContainer': {'Metadata': [
+                {'guid': 'plex://show/%s' % PLEX_SHOW_KEY}]}})
+        if body.get('title') == 'Yellow Mirror':
+            return Resp(200, {'MediaContainer': {'Metadata': [plex_show()]}})
+        if body.get('type') == 3:
+            return Resp(200, {'MediaContainer': {'Metadata': [{
+                'ratingKey': PLEX_SEASON_KEY, 'type': 'season', 'index': 1,
+                'guid': 'plex://season/%s' % PLEX_SEASON_KEY,
+                'parentGuid': 'plex://show/%s' % PLEX_SHOW_KEY,
+                'parentKey': '/library/metadata/%s' % PLEX_SHOW_KEY}]}})
+        return Resp(200, {'MediaContainer': {'Metadata': []}})
+
+    def plex_get(self, url, params):
+        if url.endswith('/library/metadata/%s' % PLEX_SHOW_KEY):
+            record = next(iter(self.plex_records.values()), None) or \
+                plex_show()
+            return Resp(200, {'MediaContainer': {
+                'identifier': 'tv.plex.provider.metadata',
+                'librarySectionID': 'home', 'Metadata': [record]}})
+        if url.endswith('/children'):
+            return Resp(200, {'MediaContainer': {'size': 1, 'Metadata': [
+                {'ratingKey': PLEX_SEASON_KEY,
+                 'key': '/library/metadata/%s/children' % PLEX_SEASON_KEY,
+                 'parentRatingKey': PLEX_SHOW_KEY}]}})
+        return Resp(404, {})
+
+    # TMDB, likewise.
+    def tmdb_post(self, body):
+        return Resp(405)
+
+    def tmdb_get(self, url, params):
+        path = url.split('/3/', 1)[-1]
+        if path == 'search/tv' and params.get('query') == 'Yellow Mirror':
+            return Resp(200, {'results': [{
+                'id': 9001, 'name': 'Yellow Mirror',
+                'first_air_date': '2026-03-01', 'overview': 'Stories.'}]})
+        if path == 'search/tv':
+            return Resp(200, {'results': []})
+        if path == 'tv/9001':
+            return Resp(200, TMDB_SHOW)
+        if path == 'tv/9001/season/1':
+            return Resp(200, TMDB_SEASON)
+        if path == 'find/78874' and \
+                params.get('external_source') == 'tvdb_id':
+            return Resp(200, {'tv_results': [{'id': 1437}]})
+        if path == 'tv/1437':
+            return Resp(200, TMDB_FIREFLY)
+        if path == 'tv/1437/season/1':
+            return Resp(200, TMDB_FIREFLY_S1)
+        return Resp(404, {})
+
+    def post(self, status=200, **hints):
+        r = self.client.post('/tvmaze/library/metadata/matches', json=hints)
+        self.assertEqual(r.status_code, status, r.get_json())
+        return r.get_json()['MediaContainer']['Metadata']
+
+    def get(self, path, status=200):
+        r = self.client.get('/tvmaze' + path)
+        self.assertEqual(r.status_code, status, r.get_json())
+        return r.get_json()
+
+    def sent(self, source=None, method=None):
+        return [c for c in self.calls
+                if (source is None or c[0] == source) and
+                (method is None or c[1] == method)]
+
+
+class FallbackTest(SourcesTest):
+    """Fix Match lists TMDB's and Plex's results for a show TVmaze doesn't
+    have (TVMAZE_FALLBACK), and such a show is served from there. From
+    TheTVDB-Provider 1.4.0."""
+
+    def keys(self, items):
+        return [(i['ratingKey'], i['score']) for i in items]
+
+    def test_fix_match_lists_tmdb_then_plex_below_a_sure_tvmaze_match(self):
+        # TVmaze offers only Black Mirror, a guess.
+        self.tvmaze_rows = [row(305, 'Black Mirror', 2011, 'GB')]
+        found = self.post(type=2, title='Yellow Mirror', year=2026, manual=1)
+        # TMDB first (81), then Plex's same show left out: it carries the
+        # same TMDB id. TVmaze's guess last.
+        self.assertEqual(self.keys(found), [('tmdbs-9001', 81),
+                                            ('show-305', 50)])
+        self.assertTrue(found[0]['summary'].startswith('[From TMDB] '))
+        with mock.patch.object(config, 'fallback_order', ['plex', 'tmdb']):
+            found = self.post(type=2, title='Yellow Mirror', year=2026,
+                              manual=1)
+        self.assertEqual(self.keys(found)[0], ('plex-' + PLEX_SHOW_KEY, 81))
+        self.assertTrue(found[0]['summary'].startswith('[From Plex] '))
+        self.assertNotIn('Similar', found[0])
+        self.assertEqual(found[0]['guid'],
+                         '%s://show/plex-%s' % (ID, PLEX_SHOW_KEY))
+
+    def test_never_in_an_automatic_match(self):
+        self.tvmaze_rows = [row(305, 'Black Mirror', 2011, 'GB')]
+        self.assertEqual(self.post(type=2, title='Yellow Mirror', year=2026),
+                         [])
+        self.assertEqual(self.calls, [])
+
+    def test_not_when_tvmaze_has_a_sure_match(self):
+        self.tvmaze_rows = [row(77, 'Yellow Mirror', 2026, 'GB')]
+        found = self.post(type=2, title='Yellow Mirror', year=2026, manual=1)
+        self.assertEqual([i['ratingKey'] for i in found], ['show-77'])
+        self.assertEqual(self.sent('plex', 'POST'), [])
+        self.assertEqual([c for c in self.sent('tmdb')
+                          if 'search' in c[2]], [])
+
+    def test_off_or_without_keys_lists_nothing_extra(self):
+        for patch in ({'fallback_order': []}, {'plex_token': '',
+                                               'tmdb_key': ''}):
+            self.calls.clear()
+            with mock.patch.multiple(config, **patch):
+                found = self.post(type=2, title='Yellow Mirror', year=2026,
+                                  manual=1)
+            self.assertEqual(found, [], patch)
+            self.assertEqual([c for c in self.calls if 'search' in c[2] or
+                              c[1] == 'POST'], [], patch)
+
+    def test_leftover_ids_are_not_sent_to_plex(self):
+        with mock.patch.object(config, 'fallback_order', ['plex']):
+            self.post(type=2, title='Yellow Mirror', year=2026, manual=1,
+                      guid='imdb://tt0087167')
+        body = self.sent('plex', 'POST')[-1][3]
+        self.assertNotIn('guid', body)
+        self.assertEqual(body['title'], 'Yellow Mirror')
+
+    def test_a_tmdb_show_is_served_from_tmdb(self):
+        show = self.get('/library/metadata/tmdbs-9001?X-Plex-Country=GB')[
+            'MediaContainer']['Metadata'][0]
+        self.assertEqual(show['guid'], '%s://show/tmdbs-9001' % ID)
+        self.assertEqual(show['title'], 'Yellow Mirror')
+        self.assertEqual(show['contentRating'], 'gb/15')
+        self.assertEqual(show['tagline'], 'Look closer.')
+        self.assertIn({'id': 'tmdb://9001'}, show['Guid'])
+        self.assertEqual(show['Rating'], [{
+            'image': 'themoviedb://image.rating', 'type': 'audience',
+            'value': 7.8}])
+        seasons = self.get('/library/metadata/tmdbs-9001/children')[
+            'MediaContainer']['Metadata']
+        self.assertEqual([s['ratingKey'] for s in seasons], ['tmdbs-9001-s1'])
+        eps = self.get('/library/metadata/tmdbs-9001-s1/children')[
+            'MediaContainer']['Metadata']
+        self.assertEqual([(e['ratingKey'], e['title']) for e in eps],
+                         [('tmdbs-9001-s1-e1', 'Pilot'),
+                          ('tmdbs-9001-s1-e2', 'Two')])
+        self.assertEqual(eps[0]['Rating'][0]['value'], 8.1)
+        self.assertNotIn('Rating', eps[1])
+        self.assertEqual(eps[0]['Role'][0]['tag'], 'Gus Guest')
+        art = self.get('/library/metadata/tmdbs-9001/images')[
+            'MediaContainer']['Image']
+        self.assertIn('coverPoster', [a['type'] for a in art])
+        self.get('/library/metadata/tmdbs-404', 404)
+
+    def test_season_and_episode_of_a_tmdb_show_come_from_tmdb(self):
+        parent = '%s://show/tmdbs-9001' % ID
+        season = self.post(type=3, index=1, parentGuid=parent)
+        self.assertEqual(self.keys(season), [('tmdbs-9001-s1', 100)])
+        ep = self.post(type=4, index=1, parentIndex=1,
+                       grandparentGuid=parent)
+        self.assertEqual(self.keys(ep), [('tmdbs-9001-s1-e1', 100)])
+
+    def test_rematch_by_our_tmdb_guid_only_if_it_fits(self):
+        guid = '%s://show/tmdbs-9001' % ID
+        self.assertEqual(self.keys(self.post(type=2, title='Yellow Mirror',
+                                             year=2026, guid=guid)),
+                         [('tmdbs-9001', 100)])
+        # The guid an earlier match left on an item that isn't this show.
+        self.tvmaze_rows = [row(180, 'Firefly', 2002, 'US')]
+        self.assertEqual(self.post(type=2, title='Firefly', year=2002,
+                                   guid=guid)[0]['ratingKey'], 'show-180')
+
+    def test_a_plex_show_is_served_from_plex_with_keys_pointing_here(self):
+        mc = self.get('/library/metadata/plex-%s?X-Plex-Language=en-US'
+                      % PLEX_SHOW_KEY)['MediaContainer']
+        self.assertEqual(mc['identifier'], ID)
+        self.assertNotIn('librarySectionID', mc)
+        self.assertEqual(mc['Metadata'][0]['ratingKey'],
+                         'plex-' + PLEX_SHOW_KEY)
+        # The token goes in a header, never in the URL.
+        call = self.sent('plex', 'GET')[-1]
+        self.assertEqual(call[3], {'X-Plex-Language': 'en-US'})
+        self.assertEqual(call[4].get('X-Plex-Token'), 'tok')
+        season = self.get('/library/metadata/plex-%s/children'
+                          % PLEX_SHOW_KEY)['MediaContainer']['Metadata'][0]
+        self.assertEqual(season['ratingKey'], 'plex-' + PLEX_SEASON_KEY)
+        self.assertEqual(season['key'], '/library/metadata/plex-%s/children'
+                         % PLEX_SEASON_KEY)
+        self.get('/library/metadata/plex-%s' % ('0' * 24), 404)
+
+    def test_season_of_a_plex_show_comes_from_plex(self):
+        found = self.post(type=3, index=1,
+                          parentGuid='%s://show/plex-%s' % (ID, PLEX_SHOW_KEY))
+        body = self.sent('plex', 'POST')[-1][3]
+        self.assertEqual(body['parentGuid'], 'plex://show/' + PLEX_SHOW_KEY)
+        self.assertEqual(found[0]['ratingKey'], 'plex-' + PLEX_SEASON_KEY)
+        self.assertEqual(found[0]['parentGuid'],
+                         '%s://show/plex-%s' % (ID, PLEX_SHOW_KEY))
+
+    def test_rematch_by_our_plex_guid_only_if_it_fits(self):
+        guid = '%s://show/plex-%s' % (ID, PLEX_SHOW_KEY)
+        self.assertEqual(self.keys(self.post(type=2, title='Yellow Mirror',
+                                             year=2026, guid=guid)),
+                         [('plex-' + PLEX_SHOW_KEY, 100)])
+        self.tvmaze_rows = [row(180, 'Firefly', 2002, 'US')]
+        self.assertEqual(self.post(type=2, title='Firefly', year=2002,
+                                   guid=guid)[0]['ratingKey'], 'show-180')
+
+    def test_the_keys_are_never_in_a_url_or_a_log_line(self):
+        import logging
+        import requests
+
+        class Broken(object):
+            def get(self, url, params=None, headers=None, timeout=None):
+                full = requests.Request('GET', url, params=params).prepare()
+                raise requests.ConnectionError('failed: %s' % full.url)
+
+            def post(self, url, params=None, json=None, headers=None,
+                     timeout=None):
+                full = requests.Request('POST', url, params=params).prepare()
+                raise requests.ConnectionError('failed: %s' % full.url)
+        with mock.patch.object(self.plexmeta, '_session', Broken()), \
+                mock.patch.object(self.tmdbmeta, '_session', Broken()), \
+                mock.patch.object(config, 'tmdb_key', 'sekrit'), \
+                self.assertLogs('tvmaze_provider', level=logging.DEBUG) \
+                as logs:
+            self.assertEqual(self.plexmeta.get('/library/metadata/x',
+                                               {'X-Plex-Token': 'other'}),
+                             (503, None))
+            self.assertEqual(self.plexmeta.match(
+                {'type': 2, 'title': 'Yellow Mirror'}, ID), [])
+            self.assertIsNone(self.tmdbmeta.get('tv/1'))
+        text = '\n'.join(logs.output)
+        self.assertNotIn('tok', text.replace('Token', ''))
+        self.assertNotIn('other', text)
+        self.assertNotIn('sekrit', text)
+
+    def test_a_refused_key_is_one_warning(self):
+        import logging
+        self.plex_post = lambda body: Resp(401, {})
+        with self.assertLogs('tvmaze_provider.plexmeta', logging.INFO) as logs:
+            self.plexmeta.match({'type': 2, 'title': 'A'}, ID)
+            self.plexmeta.match({'type': 2, 'title': 'B'}, ID)
+        self.assertEqual(len([l for l in logs.output
+                              if l.startswith('WARNING')]), 1)
+
+
+class EnrichTest(SourcesTest):
+    """Ratings, taglines and theme songs for TVmaze's own shows, from Plex
+    and TMDB (from TheTVDB-Provider's :dev)."""
+
+    def setUp(self):
+        super().setUp()
+        # Plex's record for Firefly, found by its TheTVDB id.
+        self.plex_records = {'tvdb://78874': {
+            'guid': 'plex://show/%s' % PLEX_SHOW_KEY, 'title': 'Firefly',
+            'Guid': [{'id': 'tvdb://78874'}, {'id': 'imdb://tt0303461'}],
+            'theme': 'https://tvthemes.plexapp.com/x.mp3?verify=1',
+            'Rating': [
+                {'image': 'imdb://image.rating', 'type': 'audience',
+                 'value': 8.94},
+                {'image': 'rottentomatoes://image.rating.ripe',
+                 'type': 'critic', 'value': 7.6},
+                {'image': 'someone://else', 'type': 'audience',
+                 'value': 1}]}}
+
+    def show(self):
+        return self.get('/library/metadata/show-180')['MediaContainer'][
+            'Metadata'][0]
+
+    def test_plex_ratings_theme_and_tmdb_tagline(self):
+        show = self.show()
+        self.assertEqual(show['Rating'], [
+            {'image': 'imdb://image.rating', 'type': 'audience',
+             'value': 8.9},
+            {'image': 'rottentomatoes://image.rating.ripe',
+             'type': 'critic', 'value': 7.6}])
+        self.assertEqual(show['theme'],
+                         'https://tvthemes.plexapp.com/x.mp3?verify=1')
+        self.assertEqual(show['tagline'], 'Shiny.')
+        # Plex was asked by the TheTVDB id alone, never by title.
+        body = self.sent('plex', 'POST')[0][3]
+        self.assertEqual(body, {'type': 2, 'guid': 'tvdb://78874'})
+
+    def test_tmdb_rating_when_plex_has_none(self):
+        self.plex_records = {}
+        show = self.show()
+        self.assertEqual(show['Rating'], [{
+            'image': 'themoviedb://image.rating', 'type': 'audience',
+            'value': 8.3}])
+        with mock.patch.object(config, 'rating_sources', ['plex']):
+            self.enrich.cache_clear()
+            self.assertNotIn('Rating', self.show())
+
+    def test_plex_record_must_list_the_same_id(self):
+        # A near miss: Plex's top answer for the id is another show.
+        self.plex_records = {'tvdb://78874': {
+            'guid': 'plex://show/%s' % PLEX_SHOW_KEY, 'title': 'Serenity',
+            'Guid': [{'id': 'tvdb://99999'}], 'theme': 'https://x/y.mp3'}}
+        show = self.show()
+        self.assertNotEqual(show.get('theme'), 'https://x/y.mp3')
+
+    def test_each_switch_turns_its_part_off(self):
+        with mock.patch.multiple(config, theme_music=False,
+                                 rating_sources=[], tmdb_taglines=False):
+            show = self.show()
+        for field in ('Rating', 'tagline'):
+            self.assertNotIn(field, show)
+        self.assertNotIn('tvthemes', show.get('theme', ''))
+
+    def test_without_keys_nothing_is_asked(self):
+        with mock.patch.multiple(config, plex_token='', tmdb_key=''):
+            show = self.show()
+            self.get('/library/metadata/season-180-aired-1/children')
+        self.assertEqual(self.calls, [])
+        self.assertNotIn('Rating', show)
+        self.assertNotIn('tagline', show)
+
+    def test_episode_rating_only_when_tmdb_aired_it_the_same_day(self):
+        eps = {e['index']: e for e in self.get(
+            '/library/metadata/season-180-aired-1/children')[
+            'MediaContainer']['Metadata']}
+        self.assertEqual(eps[1]['Rating'], [{
+            'image': 'themoviedb://image.rating', 'type': 'audience',
+            'value': 7.6}])
+        # TMDB's episode 11 aired a day after TVmaze's Serenity.
+        self.assertNotIn('Rating', eps[11])
+        # Another order: TMDB numbers episodes in aired order only.
+        dvd = self.get('/library/metadata/season-180-alt1-1/children')[
+            'MediaContainer']['Metadata']
+        self.assertFalse(any('Rating' in e for e in dvd))
+
+    def test_a_failing_source_never_fails_the_show(self):
+        import requests
+
+        class Broken(object):
+            def get(self, *a, **k):
+                raise requests.ConnectionError('down')
+            post = get
+        with mock.patch.object(self.plexmeta, '_session', Broken()), \
+                mock.patch.object(self.tmdbmeta, '_session', Broken()):
+            show = self.show()
+        self.assertEqual(show['ratingKey'], 'show-180')
+        self.assertNotIn('Rating', show)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

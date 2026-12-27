@@ -141,6 +141,11 @@ def _guid_values(hints):
             yield value.strip()
 
 
+def guid_values(hints):
+    """Every guid the hints carry, as strings."""
+    return list(_guid_values(hints))
+
+
 def own_guid_id(hints, identifier):
     """A TVmaze show id out of one of this provider's own guids."""
     for value in _guid_values(hints):

@@ -28,7 +28,7 @@ from datetime import date
 from flask import Blueprint, jsonify, request
 
 from .config import config, truthy
-from . import fanart, mapping, matching, tvmaze
+from . import enrich, fanart, mapping, matching, plexmeta, tmdbmeta, tvmaze
 
 log = logging.getLogger(__name__)
 
@@ -353,9 +353,18 @@ def show_to_item(show, identifier, cast=None, crew=None, image_rows=None,
     guids = mapping.external_guids(show)
     if guids:
         item['Guid'] = guids
-    theme = tvmaze.theme_url(fanart.tvdb_id_of(show))
+    # What TVmaze lacks, from Plex and TMDB when their keys are set (see
+    # enrich.py); without the keys, nothing is asked.
+    tvdb_id, imdb_id = enrich.ids_of(show)
+    theme = enrich.theme(tvdb_id, imdb_id) or tvmaze.theme_url(tvdb_id)
     if theme:
         item['theme'] = theme
+    found = enrich.show_ratings(tvdb_id, imdb_id)
+    if found:
+        item['Rating'] = found
+    tagline = enrich.tagline(show)
+    if tagline:
+        item['tagline'] = tagline
 
     images = mapping.images_for(show, image_rows, title) + \
         fanart.show_images(show, title)
@@ -509,6 +518,13 @@ def episode_to_item(row, identifier, order, show_id, show_name=''):
     if regulars or visiting or guests.get('guestcrew'):
         item.update(mapping.people_by_job(regulars + visiting,
                                           guests.get('guestcrew')))
+    # TMDB's rating (TMDB_RATINGS), aired order only: TMDB has no other.
+    if (order or AIRED) == AIRED and config.tmdb_key and \
+            'tmdb' in config.rating_sources:
+        found = enrich.episode_rating(tvmaze.show(show_id), row['season'],
+                                      row['number'], aired)
+        if found:
+            item['Rating'] = found
     return item
 
 
@@ -1068,6 +1084,103 @@ def make_tv_provider(name, identifier, title):
                             return box([item])
         return box([])
 
+    # ------------------------------------------- shows from Plex and TMDB
+    # Fix Match can list Plex's and TMDB's results for a show TVmaze
+    # doesn't have (TVMAZE_FALLBACK; from TheTVDB-Provider 1.4.0). A show
+    # matched to one is served from it under keys of its own (plex-...,
+    # tmdbs-...), seasons and episodes too.
+
+    def fits_item(item, hints):
+        names = [mapping.text_of(item.get('originalTitle'))] \
+            if item.get('originalTitle') else []
+        return matching.fits(plexmeta.as_show(item), hints, names)
+
+    def plex_rematch(hints):
+        """A show already matched to Plex's data, matched again by its
+        guid, or None. Only if Plex's show fits the item: ids left on an
+        item are what brought a wrong match back before."""
+        for value in mapping.guid_values(hints):
+            key = plexmeta.own_guid_key(value, identifier)
+            if not key:
+                continue
+            status, data = plexmeta.get('/library/metadata/%s' % key)
+            found = ((data or {}).get('MediaContainer') or {}).get(
+                'Metadata') or []
+            if status != 200 or not found:
+                return None
+            item = plexmeta.rewrite(found[0], identifier)
+            if not fits_item(item, hints):
+                return None
+            item['score'] = 100
+            return [item]
+        return None
+
+    def tmdb_rematch(hints):
+        found = tmdbmeta.rematch(hints, identifier)
+        if not found or not fits_item(found[0], hints):
+            return None
+        found[0]['score'] = 100
+        return found
+
+    def plex_proxy(key, tail=''):
+        """One of our plex- items, answered from Plex's metadata."""
+        args = {k: v for k, v in request.args.items()
+                if k.lower() != 'x-plex-token'}
+        status, data = plexmeta.get('/library/metadata/%s%s' % (key, tail),
+                                    args)
+        if status == 401 and tail in ('/images', '/extras'):
+            # Plex's service wants a token for these; without one, nothing
+            # to add rather than an error Plex retries.
+            return box([], total=0)
+        if status == 404:
+            return not_found()
+        if status != 200 or not isinstance(data, dict):
+            return jsonify({'error': 'Plex metadata unavailable'}), 503
+        return jsonify(plexmeta.rewrite(data, identifier))
+
+    def tmdb_serve(rating_key, tail=''):
+        """One of our TMDB items, answered from TMDB."""
+        start, size = paging()
+        status, items, total = tmdbmeta.answer(rating_key, tail, identifier,
+                                               start, size)
+        if status == 404:
+            return not_found()
+        if status != 200:
+            return jsonify({'error': 'TMDB unavailable'}), 503
+        if tail == '/images':
+            return jsonify({'MediaContainer': {
+                'offset': 0, 'totalSize': len(items), 'identifier': identifier,
+                'size': len(items), 'Image': items}})
+        offset = start if tail in ('/children', '/grandchildren') else 0
+        return box(items, offset=offset, total=total)
+
+    def foreign(rating_key, tail=''):
+        """The answer for a key of a show from Plex or TMDB, else None."""
+        key = plexmeta.plex_key(rating_key)
+        if key:
+            return plex_proxy(key, tail)
+        if tmdbmeta.parse_key(rating_key):
+            return tmdb_serve(rating_key, tail)
+        return None
+
+    # Fix Match sources by name, tried in TVMAZE_FALLBACK's order.
+    sources = {'plex': plexmeta, 'tmdb': tmdbmeta}
+
+    def fallback_items(hints, items):
+        """The fallback sources' results, in order: the first source's
+        named results cap at 81, the next one's at 80, and a title one
+        source already offered isn't offered again by the next."""
+        extra, rank = [], 0
+        for source_name in config.fallback_order:
+            source = sources[source_name]
+            if not source.searchable():
+                continue
+            extra += source.fix_match_items(
+                hints, identifier, items + extra,
+                cap=matching.SCORE_FLOOR - 1 - rank)
+            rank += 1
+        return extra
+
     @bp.route('/library/metadata/matches', methods=['POST'])
     def matches():
         hints = request.get_json(silent=True) or {}
@@ -1082,10 +1195,31 @@ def make_tv_provider(name, identifier, title):
             mtype = int(hints.get('type') or 0)
         except (TypeError, ValueError):
             mtype = 0
+        # Seasons and episodes of a show matched through Plex or TMDB come
+        # from there, and a show matched to one is matched to it again.
+        if mtype in (SEASON, EPISODE):
+            for source in (plexmeta, tmdbmeta):
+                found = source.season_or_episode(hints, identifier)
+                if found is not None:
+                    return box(found)
+        if mtype == SHOW:
+            again = plex_rematch(hints)
+            if again is None:
+                again = tmdb_rematch(hints)
+            if again is not None:
+                return box(again)
         if mtype == SHOW:
             items, error = match_show(hints)
             if error is not None:
                 return error
+            # Fix Match only, and only when TVmaze has no sure match: a show
+            # TVmaze has is never offered from Plex or TMDB, so a library
+            # using this agent gets TVmaze's data wherever there is any.
+            if truthy(hints.get('manual')) and not any(
+                    i.get('score', 0) >= matching.SCORE_FLOOR
+                    for i in items):
+                items = items + fallback_items(hints, items)
+                items.sort(key=lambda i: -i.get('score', 0))
             # Paged after the automatic-match cap, with the true size: cut
             # to the page first, every page after the first came back empty.
             start, size = paging()
@@ -1108,6 +1242,9 @@ def make_tv_provider(name, identifier, title):
 
     @bp.route('/library/metadata/<rating_key>', methods=['GET'])
     def metadata(rating_key):
+        other = foreign(rating_key, '')
+        if other is not None:
+            return other
         kind, ident, season_no, korder = parse_key(rating_key)
         if kind is None:
             return bad_key()
@@ -1178,6 +1315,9 @@ def make_tv_provider(name, identifier, title):
 
     @bp.route('/library/metadata/<rating_key>/children', methods=['GET'])
     def children(rating_key):
+        other = foreign(rating_key, '/children')
+        if other is not None:
+            return other
         kind, ident, season_no, korder = parse_key(rating_key)
         start, size = paging()
         if kind is None:
@@ -1216,6 +1356,9 @@ def make_tv_provider(name, identifier, title):
 
     @bp.route('/library/metadata/<rating_key>/grandchildren', methods=['GET'])
     def grandchildren(rating_key):
+        other = foreign(rating_key, '/grandchildren')
+        if other is not None:
+            return other
         kind, ident, _, _ = parse_key(rating_key)
         start, size = paging()
         if kind is None:
@@ -1240,6 +1383,9 @@ def make_tv_provider(name, identifier, title):
 
     @bp.route('/library/metadata/<rating_key>/extras', methods=['GET'])
     def extras(rating_key):
+        other = foreign(rating_key, '/extras')
+        if other is not None:
+            return other
         # Plex asks every show for extras; an empty container beats a 404.
         return box([], total=0)
 
@@ -1247,6 +1393,9 @@ def make_tv_provider(name, identifier, title):
     def images(rating_key):
         """Artwork. Plex asks for this on every show and retries a 404
         eight times, so it always answers a container."""
+        other = foreign(rating_key, '/images')
+        if other is not None:
+            return other
         kind, ident, season_no, korder = parse_key(rating_key)
         if kind is None:
             return bad_key()
