@@ -812,6 +812,45 @@ class ProviderTest(unittest.TestCase):
                              [i['ratingKey'] for i in rich])
             calls.clear()
 
+    def test_extras_only_for_a_client_that_asks(self):
+        asked = []
+        show = dict(tvmaze.show('180'), officialSite='https://x.test/f',
+                    language='English',
+                    webChannel=None, schedule={'days': ['Friday'],
+                                               'time': '20:00'})
+        art = [{'type': 'typography', 'resolutions': {'original': {
+                   'url': 'https://t.test/l.jpg', 'width': 800,
+                   'height': 310}}},
+               {'type': 'poster', 'resolutions': {'original': {
+                   'url': 'https://t.test/p.jpg'}}},
+               {'type': 'banner', 'resolutions': {}}]
+
+        def akas(sid):
+            asked.append(sid)
+            return [{'name': 'Vagalume', 'country': {'code': 'BR'}},
+                    {'name': 'Firefly 1', 'country': None}, {'name': ''}]
+
+        with mock.patch.object(tvmaze, 'show', lambda sid: show), \
+                mock.patch.object(tvmaze, 'akas', akas), \
+                mock.patch.object(tvmaze, 'images', lambda sid: art):
+            plain = self.items('/library/metadata/show-180')[0]
+            self.assertNotIn('TVmaze', plain)
+            self.assertEqual(asked, [])
+            rich = self.items('/library/metadata/show-180?extras=1')[0]
+        more = rich.pop('TVmaze')
+        self.assertEqual(rich, plain)
+        self.assertEqual(more['officialSite'], 'https://x.test/f')
+        self.assertEqual(more['schedule'], {'days': ['Friday'],
+                                            'time': '20:00'})
+        self.assertEqual(more['akas'], [
+            {'name': 'Vagalume', 'country': 'BR'},
+            {'name': 'Firefly 1', 'country': ''}])
+        self.assertIn('Creator', [c['job'] for c in more['crew']])
+        self.assertEqual(more['images'], [
+            {'type': 'typography', 'url': 'https://t.test/l.jpg',
+             'width': 800, 'height': 310}])
+        self.assertNotIn('webChannel', more)
+
     def test_episode_people_stop_at_the_time_limit(self):
         # TVmaze allows about two calls a second, so a long season can't
         # fetch every episode's people inside the ~90 s Plex waits.

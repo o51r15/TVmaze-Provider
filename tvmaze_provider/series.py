@@ -389,6 +389,61 @@ def show_to_item(show, identifier, cast=None, crew=None, image_rows=None,
     return item
 
 
+def extras_of(show, show_id):
+    """What TVmaze says of a show that Plex has no field for.
+
+    Sent only to a client that asks with extras=1, under a key of its own.
+    Plex never does. The other names cost one more call; the crew and the
+    images are the ones the show was made with. Typography is lettering in
+    black on a white JPG, so whoever uses it has to take the white out."""
+    out = {}
+    url = show.get('officialSite')
+    if isinstance(url, str) and url.startswith(('http://', 'https://')):
+        out['officialSite'] = url
+    if show.get('language'):
+        out['language'] = mapping.text_of(show['language'])
+    channel = show.get('webChannel')
+    if isinstance(channel, dict) and channel.get('name'):
+        out['webChannel'] = mapping.text_of(channel['name'])
+    schedule = show.get('schedule') or {}
+    if isinstance(schedule, dict) and (schedule.get('days') or
+                                       schedule.get('time')):
+        out['schedule'] = {'days': schedule.get('days') or [],
+                           'time': schedule.get('time') or ''}
+    names = []
+    for row in tvmaze.akas(show_id) or []:
+        if not isinstance(row, dict) or not row.get('name'):
+            continue
+        country = row.get('country')
+        names.append({'name': mapping.text_of(row['name']),
+                      'country': (country.get('code') or '')
+                      if isinstance(country, dict) else ''})
+    if names:
+        out['akas'] = names
+    crew = []
+    for row in tvmaze.crew(show_id):
+        person = row.get('person') if isinstance(row, dict) else None
+        if isinstance(person, dict) and person.get('name') and \
+                row.get('type'):
+            crew.append({'job': mapping.text_of(row['type']),
+                         'name': mapping.text_of(person['name'])})
+    if crew:
+        out['crew'] = crew
+    art = []
+    for row in tvmaze.images(show_id):
+        if not isinstance(row, dict) or \
+                row.get('type') not in ('typography', 'banner'):
+            continue
+        full = (row.get('resolutions') or {}).get('original') or {}
+        if full.get('url'):
+            art.append({'type': row['type'], 'url': full['url'],
+                        'width': full.get('width'),
+                        'height': full.get('height')})
+    if art:
+        out['images'] = art
+    return out
+
+
 def make_season(show, season_no, identifier, episode_count=None,
                 show_id=None, info=None, order=AIRED):
     """A Plex season. `info` is TVmaze's season record (season_rows), for
@@ -1254,6 +1309,8 @@ def make_tv_provider(name, identifier, title):
             if not loaded:
                 return not_found()
             item, show = loaded
+            if truthy(request.args.get('extras')):
+                item['TVmaze'] = extras_of(show, ident)
             if wants_children():
                 order = choose(ident)
                 if order is None:
