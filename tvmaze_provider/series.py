@@ -747,9 +747,15 @@ def search_title(query):
 def _title_parts(query):
     """The pieces of a long title, most specific first: "Star Wars: The
     Clone Wars" -> The Clone Wars, then Star Wars (an "Episode ..." or
-    "Part ..." piece on its own is skipped)."""
-    pieces = [p.strip() for p in re.split(r'\s*:\s+|\s+[-\u2013\u2014]\s+',
-                                          query) if p.strip()]
+    "Part ..." piece on its own is skipped).
+
+    The spaces are closed up first, so the split needs no r'\\s*' or
+    r'\\s+' around its marks: those, over a long run of spaces, rescan
+    the run from every position (quadratic time; CodeQL
+    py/polynomial-redos)."""
+    text = ' '.join(mapping.text_of(query).split())
+    pieces = [p.strip() for p in re.split(r': | [-\u2013\u2014] ', text)
+              if p.strip()]
     if len(pieces) < 2:
         return []
     return [p for p in reversed(pieces)
@@ -784,8 +790,8 @@ def search_named(query):
         if bare != query and len(bare) >= 3:
             variants.append(bare)
         if '&' in query:
-            variants += [re.sub(r'\s*&\s*', ' and ', query).strip(),
-                         re.sub(r'\s*&\s*', ' ', query).strip()]
+            variants += [mapping.ampersand_as(query, 'and'),
+                         mapping.ampersand_as(query)]
         words = query.split()
         variants += [' '.join(words[:-cut]) for cut in (1, 2, 3)
                      if len(words) - cut >= 2]
@@ -1249,6 +1255,9 @@ def make_tv_provider(name, identifier, title):
                 400
         if not hints:
             hints = request.form.to_dict() or request.args.to_dict()
+        # No title or path is longer; anything can post here, and every
+        # hint goes through string work that grows with its length.
+        hints = mapping.bounded(hints)
         log.debug('[%s] match hints: %s', name, hints)
         try:
             mtype = int(hints.get('type') or 0)

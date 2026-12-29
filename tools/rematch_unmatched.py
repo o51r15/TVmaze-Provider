@@ -136,7 +136,17 @@ def comparable(text):
     return re.sub(r'[\W_]+', '', text)
 
 
-TRAILING_TAG_RE = re.compile(r'\s*\([^()]*\)\s*$')
+def without_trailing_tag(text):
+    """`text` without one "(...)" tag at its end, or None when it has none.
+    Plain string work: r'\\s*\\([^()]*\\)\\s*$' rescans a long run of
+    spaces from every position (quadratic time)."""
+    text = text.rstrip()
+    if not text.endswith(')'):
+        return None
+    opener = text.rfind('(', 0, len(text) - 1)
+    if opener < 0 or ')' in text[opener + 1:-1]:
+        return None
+    return text[:opener].rstrip()
 
 
 def name_forms(text):
@@ -145,8 +155,10 @@ def name_forms(text):
     apart and TVmaze's names don't have."""
     text = text or ''
     forms = {comparable(text)}
-    while TRAILING_TAG_RE.search(text):
-        text = TRAILING_TAG_RE.sub('', text)
+    while True:
+        text = without_trailing_tag(text)
+        if text is None:
+            break
         forms.add(comparable(text))
     forms.discard('')
     return forms

@@ -8,6 +8,7 @@ The provider tests carry over every Plex behaviour the TheTVDB provider
 had a test for, against Firefly-shaped TVmaze data.
 """
 import io
+import re
 import time
 import json
 import os
@@ -2919,6 +2920,110 @@ class EnrichTest(SourcesTest):
             show = self.show()
         self.assertEqual(show['ratingKey'], 'show-180')
         self.assertNotIn('Rating', show)
+
+
+class SlowPatternTest(unittest.TestCase):
+    """Code scanning (CodeQL py/polynomial-redos) found patterns that take
+    quadratic time on input built for it: a long run of spaces with no
+    "&", no bracket, no ":" after it, or many "<" with no ">". Anything on
+    the network can post a match. The replacements must give the same
+    answers on real titles and stay fast on hostile ones."""
+
+    TITLES = ['Shameless (US)', 'Shameless (US) (2011)', 'Doctor Who (2005)',
+              'The Office [UK]', 'Prison Break (Proof of Innocence)',
+              'Firefly', 'Firefly ()', '(US)', 'Foo (US) ', 'A (B) (US)',
+              'Mixed [US)', 'Odd (a(b)', 'Captain Caveman & Son', '&',
+              'Sex&Drugs&Rock&Roll', 'Tom  &  Jerry', 'M*A*S*H',
+              'Star Wars: The Clone Wars', 'Avatar - The Last Airbender',
+              'Harry Potter: Wizards of Baking', 'A:B', 'Spy x Family',
+              'Love/Hate', '1923', 'Shogun (1980) (JP)']
+
+    OLD_TRAILING = re.compile(r'\s*[(\[]([^()\[\]]*)[)\]]\s*$')
+    OLD_COUNTRY = re.compile(r'\s*[(\[][A-Z]{2,3}[)\]]\s*$')
+
+    def test_trailing_tag_answers_as_the_old_pattern(self):
+        for title in self.TITLES:
+            found = self.OLD_TRAILING.search(title)
+            want = (found.start(), found.group(1)) if found else None
+            self.assertEqual(mapping.trailing_tag(title), want, title)
+
+    def test_country_tags_come_off_as_before(self):
+        def old(text):
+            text = text.strip()
+            while self.OLD_COUNTRY.search(text) and \
+                    self.OLD_COUNTRY.sub('', text):
+                text = self.OLD_COUNTRY.sub('', text).rstrip()
+            return text
+        for title in self.TITLES:
+            self.assertEqual(mapping.clean_title(title).strip(),
+                             mapping.clean_title(old(title)).strip(), title)
+        self.assertEqual(mapping.clean_title('Shameless (US)'), 'Shameless')
+
+    def test_ampersand_spellings(self):
+        self.assertEqual(mapping.ampersand_as('Captain Caveman & Son', 'and'),
+                         'Captain Caveman and Son')
+        self.assertEqual(mapping.ampersand_as('Sex&Drugs&Rock&Roll'),
+                         'Sex Drugs Rock Roll')
+        self.assertEqual(mapping.ampersand_as('Tom  &  Jerry', 'and'),
+                         'Tom and Jerry')
+        self.assertEqual(mapping.ampersand_as('No ampersand  here'),
+                         'No ampersand  here')
+        self.assertIn('captaincavemanandson',
+                      matching.name_forms('Captain Caveman & Son'))
+
+    def test_title_pieces_as_before(self):
+        self.assertEqual(series._title_parts('Star Wars: The Clone Wars'),
+                         ['The Clone Wars', 'Star Wars'])
+        self.assertEqual(series._title_parts('Avatar - The Last Airbender'),
+                         ['The Last Airbender', 'Avatar'])
+        self.assertEqual(series._title_parts('Avatar  \u2013  The  Last'),
+                         ['The Last', 'Avatar'])
+        self.assertEqual(series._title_parts('A:B'), [])
+        self.assertEqual(series._title_parts('Spider-Man'), [])
+
+    def test_html_as_before(self):
+        self.assertEqual(mapping.clean_html(
+            '<p>One <b>two</b></p> <p class="x">Three<br/>four</p>'),
+            'One two\n\nThree\nfour')
+        self.assertEqual(mapping.clean_html('<p>Tom &amp; Jerry</p>'),
+                         'Tom & Jerry')
+
+    def test_id_hints_still_read(self):
+        self.assertEqual(mapping.clean_title('Firefly { tvmaze-180 }'),
+                         'Firefly')
+        self.assertEqual(mapping.clean_title('Firefly {tvdb-78874}'),
+                         'Firefly')
+        self.assertIn(('imdb', 'tt0303461'), mapping.external_ids(
+            {'title': 'Firefly [imdb tt0303461]'}))
+
+    def test_hostile_input_stays_fast(self):
+        n = 50000
+        cases = [' ' * n, 'a' + ' ' * n + 'b', '<' * n, '[' + ' ' * n,
+                 '{' + ' ' * n, 'a' + ' ' * n + ': b', 'tvmaze ' * 5000]
+        funcs = (mapping.clean_title, mapping.clean_html, matching.strip_known,
+                 matching.name_forms, series._title_parts,
+                 lambda s: mapping.hint_year({'title': s}),
+                 lambda s: mapping.external_ids({'title': s}))
+        t0 = time.perf_counter()
+        for fn in funcs:
+            for text in cases:
+                fn(text)
+        # Quadratic, these took minutes; linear, well under a second.
+        self.assertLess(time.perf_counter() - t0, 5.0)
+
+    def test_match_hints_are_capped(self):
+        self.assertEqual(len(mapping.bounded({'title': 'x' * 5000})['title']),
+                         mapping.MAX_HINT)
+        self.assertEqual(mapping.bounded({'type': 2, 'manual': 1}),
+                         {'type': 2, 'manual': 1})
+        with stub_client(search=lambda q: []):
+            from tvmaze_provider import app as app_mod
+            client = app_mod.create_app().test_client()
+            t0 = time.perf_counter()
+            resp = client.post('/tvmaze/library/metadata/matches', json={
+                'type': 2, 'title': 'a' + ' ' * 10 ** 6 + 'b'})
+        self.assertEqual(resp.status_code, 200)
+        self.assertLess(time.perf_counter() - t0, 5.0)
 
 
 if __name__ == '__main__':

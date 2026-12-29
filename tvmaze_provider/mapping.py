@@ -29,10 +29,15 @@ GUID_KEYS = ('guid', 'guids', 'Guid')
 
 # {tvmaze-180}, {tvdb-78874}, {imdb-tt0303461} in a folder or file name,
 # and the bare forms Plex writes into the Fix Match field.
-TVMAZE_HINT_RE = re.compile(r'\{?\s*tvmaze[-_: ]+(\d+)\s*\}?', re.I)
-TVDB_HINT_RE = re.compile(r'\{?\s*tvdb[-_: ]+(\d+)\s*\}?', re.I)
-IMDB_HINT_RE = re.compile(r'\{?\s*imdb[-_: ]+(tt\d+)\s*\}?', re.I)
-TMDB_HINT_RE = re.compile(r'\{?\s*tmdb[-_: ]+(\d+)\s*\}?', re.I)
+# "{tvmaze-180}", "{tvdb-78874}", "[imdb tt0303461]" in a title or file
+# name. The spaces inside the brace are only taken after a brace: a bare
+# r'\{?\s*' in front rescans a long run of spaces from every position
+# (quadratic time). Spaces before a hint don't need taking: clean_title
+# closes up the gap it leaves.
+TVMAZE_HINT_RE = re.compile(r'(?:\{\s*)?tvmaze[-_: ]+(\d+)\s*\}?', re.I)
+TVDB_HINT_RE = re.compile(r'(?:\{\s*)?tvdb[-_: ]+(\d+)\s*\}?', re.I)
+IMDB_HINT_RE = re.compile(r'(?:\{\s*)?imdb[-_: ]+(tt\d+)\s*\}?', re.I)
+TMDB_HINT_RE = re.compile(r'(?:\{\s*)?tmdb[-_: ]+(\d+)\s*\}?', re.I)
 ALL_HINT_RES = (TVMAZE_HINT_RE, TVDB_HINT_RE, IMDB_HINT_RE, TMDB_HINT_RE)
 
 # Guids other agents and providers leave on a library.
@@ -55,10 +60,63 @@ YEAR_RE = re.compile(r'(?<!\d)(19\d{2}|20\d{2})(?!\d)')
 # a show called 1923 or 1883.
 BRACKET_YEAR_RE = re.compile(r'[(\[](19\d{2}|20\d{2})[)\]]')
 # "(US)", "(UK)" at the end of a title. TVmaze's names have no such tag,
-# and its search answers nothing at all for "Shameless (US)".
-COUNTRY_TAG_RE = re.compile(r'\s*[(\[][A-Z]{2,3}[)\]]\s*$')
+# and its search answers nothing at all for "Shameless (US)". Matched by
+# trailing_tag, not a regex (see there).
+COUNTRY_TAG_RE = re.compile(r'^[A-Z]{2,3}$')
 RATING_KEY_SAFE_RE = re.compile(r'[^a-zA-Z0-9_-]')
-TAG_RE = re.compile(r'<[^>]+>')
+# An HTML tag. Not "<[^>]+>": on text with many "<" and no ">" that one
+# scans to the end from every "<", which takes quadratic time.
+TAG_RE = re.compile(r'<[^<>]+>')
+# A cap on any one match hint, well past any title or file path. Plex
+# never sends more, but anything on the network can post to the provider.
+MAX_HINT = 1024
+
+
+def trailing_tag(text):
+    """A bracketed tag ending `text` -> (where the name before it ends,
+    the tag's text), or None. "Shameless (US) " -> (9, 'US').
+
+    Brackets may be round or square, and the tag holds no bracket. Plain
+    string work rather than r'\\s*[(\\[]([^()\\[\\]]*)[)\\]]\\s*$': that
+    pattern, searched over a long run of spaces, backtracks through the
+    whole run from every position (quadratic time; CodeQL
+    py/polynomial-redos).
+    """
+    text = text_of(text).rstrip()
+    if not text or text[-1] not in ')]':
+        return None
+    body = text[:-1]
+    opener = max(body.rfind('('), body.rfind('['))
+    if opener < 0:
+        return None
+    inner = body[opener + 1:]
+    if ')' in inner or ']' in inner:
+        return None
+    return len(body[:opener].rstrip()), inner
+
+
+def ampersand_as(text, word=''):
+    """"Captain Caveman & Son" with "&" as `word` ("and"), or as a space
+    when `word` is empty, and the spaces around it as one.
+
+    Not re.sub(r'\\s*&\\s*', ...): with no "&" in a long run of spaces,
+    that scans the rest of the run from every position (quadratic time;
+    CodeQL py/polynomial-redos). Splitting on whitespace is linear, and
+    the other runs of spaces it also closes up don't matter to a name.
+    """
+    text = text_of(text)
+    if '&' not in text:
+        return text
+    return ' '.join(text.replace('&', ' %s ' % word if word else ' ')
+                    .split())
+
+
+def bounded(hints):
+    """Match hints with every string cut to MAX_HINT characters."""
+    if not isinstance(hints, dict):
+        return hints
+    return {k: v[:MAX_HINT] if isinstance(v, str) else v
+            for k, v in hints.items()}
 
 
 # ------------------------------------------------------------------ coercion
@@ -77,7 +135,7 @@ def clean_html(value):
     text = text_of(value)
     if not text:
         return ''
-    text = re.sub(r'</p>\s*<p[^>]*>', '\n\n', text, flags=re.I)
+    text = re.sub(r'</p>\s*<p[^<>]*>', '\n\n', text, flags=re.I)
     text = re.sub(r'<br\s*/?>', '\n', text, flags=re.I)
     text = TAG_RE.sub('', text)
     text = html.unescape(text)
@@ -227,8 +285,11 @@ def clean_title(text):
         text = pattern.sub(' ', text)
     text = re.sub(r'[(\[](19\d{2}|20\d{2})[)\]]', ' ', text)
     text = text.strip()
-    while COUNTRY_TAG_RE.search(text) and COUNTRY_TAG_RE.sub('', text):
-        text = COUNTRY_TAG_RE.sub('', text).rstrip()
+    while True:
+        tag = trailing_tag(text)
+        if not tag or not tag[0] or not COUNTRY_TAG_RE.match(tag[1]):
+            break
+        text = text[:tag[0]]
     # Dots are word separators only in a name with no spaces
     # (Firefly.2002.S01E01). In a real title they're part of it:
     # "Marvel's Agents of S.H.I.E.L.D." searched as "S H I E L D" finds

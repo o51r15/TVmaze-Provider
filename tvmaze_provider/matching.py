@@ -19,7 +19,6 @@ import unicodedata
 
 from . import mapping
 
-TRAILING_TAG_RE = re.compile(r'\s*[(\[]([^()\[\]]*)[)\]]\s*$')
 BRACKET_YEAR_RE = re.compile(r'^(19\d{2}|20\d{2})$')
 # Country tags as Plex, Sonarr and TheTVDB write them, to TVmaze's codes.
 COUNTRY_ALIASES = {'UK': 'GB', 'USA': 'US', 'ENG': 'GB'}
@@ -58,17 +57,18 @@ def strip_known(text):
     text = mapping.text_of(text).strip()
     year = country = None
     while True:
-        found = TRAILING_TAG_RE.search(text)
-        if not found or not text[:found.start()].strip():
+        found = mapping.trailing_tag(text)
+        if not found or not found[0]:
             break
-        tag = found.group(1).strip()
+        end, tag = found
+        tag = tag.strip()
         if BRACKET_YEAR_RE.match(tag) and not year:
             year = tag
         elif COUNTRY_RE.match(tag) and not country:
             country = COUNTRY_ALIASES.get(tag, tag)
         else:
             break
-        text = text[:found.start()].rstrip()
+        text = text[:end]
     return text, year, country
 
 
@@ -81,7 +81,7 @@ def spellings(text):
     for "The Fall Guy" and "Captain Caveman and Son". From
     TheTVDB-Provider."""
     text = mapping.text_of(text)
-    anded = re.sub(r'\s*&\s*', ' and ', text)
+    anded = mapping.ampersand_as(text, 'and')
     return {text, anded, LEADING_ARTICLE_RE.sub('', text),
             LEADING_ARTICLE_RE.sub('', anded)}
 
