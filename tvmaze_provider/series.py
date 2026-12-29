@@ -873,8 +873,12 @@ def make_tv_provider(name, identifier, title):
         return jsonify({'error': 'not found'}), 404
 
     def unavailable():
-        return jsonify({'error': 'upstream unavailable',
-                        'detail': 'TVmaze did not answer; try again'}), 503
+        resp = jsonify({'error': 'upstream unavailable',
+                        'detail': 'TVmaze did not answer; try again'})
+        busy = tvmaze.busy_for()
+        if busy:
+            resp.headers['Retry-After'] = str(busy)
+        return resp, 503
 
     def bad_key():
         return jsonify({'error': 'unrecognised rating key'}), 404

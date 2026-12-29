@@ -73,6 +73,7 @@ def cache_stats():
 def cache_clear():
     _cache.clear()
     _theme_down.update(until=0.0, warned=None)
+    _busy['until'] = 0.0
 
 
 # --------------------------------------------------------------------- pacing
@@ -101,6 +102,16 @@ class Pacer(object):
 
 
 _pacer = Pacer()
+
+
+# Until when TVmaze asked to be left alone.
+_busy = {'until': 0.0}
+
+
+def busy_for():
+    """Seconds TVmaze still wants to be left alone, or 0."""
+    left = _busy['until'] - time.monotonic()
+    return int(left) + 1 if left > 0 else 0
 
 
 def _retry_after(resp, attempt):
@@ -166,9 +177,15 @@ def _fetch(path, params, key):
             # once per pause, and is never cached.
             _pacer.limited += 1
             delay = _retry_after(resp, attempt)
+            attempt += 1
+            _busy['until'] = time.monotonic() + delay
+            if attempt >= attempts:
+                # Asked often enough: the caller is told how long to wait
+                # instead of waiting for nothing here.
+                last = 'HTTP 429'
+                break
             log.info('%s -> 429; waiting %.1fs', path, delay)
             time.sleep(delay)
-            attempt += 1
             last = 'HTTP 429'
             continue
 

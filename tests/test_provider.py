@@ -363,6 +363,16 @@ class ClientTest(unittest.TestCase):
             # Not cached as absent: the next call goes upstream again.
             self.assertEqual(tvmaze.get_json('shows/1'), None)
 
+    def test_the_wait_is_passed_on(self):
+        self.session(*[FakeResp(429, headers={'Retry-After': '20'})] * 9)
+        with setting(retries=2):
+            self.assertIsNone(tvmaze.get_json('shows/1'))
+        self.assertIn(tvmaze.busy_for(), (20, 21))
+        # The last refusal isn't slept through as well.
+        self.assertEqual(self.sleep.call_count, 1)
+        tvmaze.cache_clear()
+        self.assertEqual(tvmaze.busy_for(), 0)
+
     def test_404_is_remembered(self):
         sess = self.session(FakeResp(404))
         self.assertIsNone(tvmaze.get_json('shows/9'))
